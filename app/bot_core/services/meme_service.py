@@ -223,7 +223,7 @@ def _build_mock_templates() -> list[MemeTemplateInfo]:
 
 
 class MemeService:
-    """Interfaces with meme-generator-rs (or offline mock engine) under a single-concurrency render lock."""
+    """Interfaces with meme-generator-rs HTTP (primary), Python HTTP, optional in-process, or mock engine."""
 
     def __init__(
         self,
@@ -241,6 +241,8 @@ class MemeService:
         self._recent_random: deque[str] = deque(maxlen=32)
         self.using_mock: bool = False
         self.engine_online: bool = False
+        self.active_backend: str = "mock"  # "rs_http" | "py_http" | "inprocess" | "mock"
+        self.engine_version: str = ""
         self.last_refresh_at: float = 0.0
 
     @property
@@ -258,78 +260,185 @@ class MemeService:
             tpl.enabled = key not in disabled
 
     async def refresh_templates(self) -> list[MemeTemplateInfo]:
-        """Load template metadata from local meme-generator-rs, falling back to mock when configured."""
+        """Load template metadata from configured/detected backend, falling back to mock when allowed."""
         cfg = self.config_mgr.config.meme_engine
         if cfg.mock_mode == "always":
             self._load_mock_catalog()
             return self.list_templates()
 
-        loaded = await self._fetch_from_rs_engine()
+        backend_pref = cfg.backend
+        loaded: list[MemeTemplateInfo] = []
+        detected = ""
+
+        if backend_pref == "inprocess":
+            loaded = await asyncio.to_thread(self._fetch_inprocess_templates)
+            if loaded:
+                detected = "inprocess"
+        else:
+            loaded, detected = await self._fetch_from_http_engine(backend_pref)
+
         if loaded:
             self._templates = {t.key: t for t in loaded}
             self.using_mock = False
             self.engine_online = True
+            self.active_backend = detected or "rs_http"
             self.last_refresh_at = time.time()
             self._apply_enabled_flags()
             return self.list_templates()
 
         self.engine_online = False
+        self.engine_version = ""
         if cfg.mock_mode == "auto":
             self._load_mock_catalog()
         else:
             self._templates = {}
             self.using_mock = False
+            self.active_backend = "offline"
         return self.list_templates()
 
     def _load_mock_catalog(self) -> None:
         mocks = _build_mock_templates()
         self._templates = {t.key: t for t in mocks}
         self.using_mock = True
+        self.active_backend = "mock"
         self.last_refresh_at = time.time()
         self._apply_enabled_flags()
 
-    async def _fetch_from_rs_engine(self) -> list[MemeTemplateInfo]:
+    async def _fetch_from_http_engine(self, backend_pref: str) -> tuple[list[MemeTemplateInfo], str]:
         base = self.config_mgr.config.meme_engine.base_url.rstrip("/")
-        timeout = min(6.0, self.config_mgr.config.meme_engine.timeout_seconds)
+        timeout = min(8.0, self.config_mgr.config.meme_engine.timeout_seconds)
         try:
             async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-                # Try meme-generator-rs v1 /meme/infos or /memes/infos first
-                for bulk_path in ("/meme/infos", "/memes/infos"):
+                is_rs = backend_pref == "rs_http"
+                if backend_pref == "auto":
                     try:
-                        resp = await client.get(f"{base}{bulk_path}")
+                        ver = await client.get(f"{base}/meme/version")
+                        if ver.is_success and ver.text.strip():
+                            is_rs = True
+                            self.engine_version = ver.text.strip().strip('"')
+                    except Exception:
+                        pass
+
+                # 1. Rust meme-generator-rs bulk endpoint: GET /meme/infos
+                if is_rs or backend_pref == "auto":
+                    try:
+                        resp = await client.get(f"{base}/meme/infos")
                         if resp.is_success:
                             payload = resp.json()
                             if isinstance(payload, list):
-                                return [self._parse_rs_info(item) for item in payload if isinstance(item, dict)]
+                                return (
+                                    [self._parse_rs_info(item) for item in payload if isinstance(item, dict)],
+                                    "rs_http",
+                                )
+                    except Exception:
+                        if backend_pref == "rs_http":
+                            return [], ""
+
+                # 2. Fallback / Python meme-generator HTTP: GET /memes/keys + /memes/{key}/info
+                keys: list[str] = []
+                detected = "rs_http" if is_rs else "py_http"
+                key_paths = ("/meme/keys", "/memes/keys") if is_rs else ("/memes/keys", "/meme/keys")
+                for keys_path in key_paths:
+                    try:
+                        resp = await client.get(f"{base}{keys_path}")
+                        if resp.is_success and isinstance(resp.json(), list):
+                            keys = [str(k) for k in resp.json()]
+                            if keys_path == "/meme/keys":
+                                detected = "rs_http"
+                            break
                     except Exception:
                         continue
-
-                # Fallback: GET /meme/keys or /memes/keys then fetch per-key info
-                keys: list[str] = []
-                for keys_path in ("/meme/keys", "/memes/keys"):
-                    resp = await client.get(f"{base}{keys_path}")
-                    if resp.is_success and isinstance(resp.json(), list):
-                        keys = [str(k) for k in resp.json()]
-                        break
                 if not keys:
-                    return []
+                    return [], ""
 
                 templates: list[MemeTemplateInfo] = []
                 for key in keys:
-                    for info_path in (f"/memes/{key}/info", f"/meme/infos/{key}"):
-                        ir = await client.get(f"{base}{info_path}")
+                    try:
+                        ir = await client.get(f"{base}/memes/{key}/info")
                         if ir.is_success and isinstance(ir.json(), dict):
                             templates.append(self._parse_rs_info(ir.json(), fallback_key=key))
-                            break
-                return templates
+                    except Exception:
+                        continue
+                return templates, detected
         except Exception as exc:
-            logger.debug("meme-generator-rs unreachable at %s: %s", base, exc)
+            logger.debug("Meme HTTP engine unreachable at %s: %s", base, exc)
+            return [], ""
+
+    def _fetch_inprocess_templates(self) -> list[MemeTemplateInfo]:
+        """Optional in-process adapter if meme_generator is installed in the same Python venv."""
+        try:
+            import meme_generator  # type: ignore[import-not-found]
+        except ImportError:
+            logger.warning("backend='inprocess' requested but meme_generator is not installed")
             return []
 
+        raw_memes = []
+        if hasattr(meme_generator, "get_memes"):
+            raw_memes = list(meme_generator.get_memes())
+        templates: list[MemeTemplateInfo] = []
+        for m in raw_memes:
+            try:
+                if hasattr(m, "info"):
+                    info_obj = m.info() if callable(m.info) else m.info
+                    if hasattr(info_obj, "model_dump"):
+                        raw_dict = info_obj.model_dump()
+                    elif isinstance(info_obj, dict):
+                        raw_dict = info_obj
+                    else:
+                        raw_dict = {
+                            "key": getattr(info_obj, "key", getattr(m, "key", "")),
+                            "keywords": list(getattr(info_obj, "keywords", [])),
+                            "tags": list(getattr(info_obj, "tags", [])),
+                            "params": {
+                                "min_images": getattr(getattr(info_obj, "params", None), "min_images", 0),
+                                "max_images": getattr(getattr(info_obj, "params", None), "max_images", 0),
+                                "min_texts": getattr(getattr(info_obj, "params", None), "min_texts", 0),
+                                "max_texts": getattr(getattr(info_obj, "params", None), "max_texts", 0),
+                                "default_texts": list(getattr(getattr(info_obj, "params", None), "default_texts", [])),
+                                "options": [],
+                            },
+                        }
+                else:
+                    pt = getattr(m, "params_type", None)
+                    raw_dict = {
+                        "key": getattr(m, "key", ""),
+                        "keywords": list(getattr(m, "keywords", [])),
+                        "tags": list(getattr(m, "tags", [])),
+                        "params": {
+                            "min_images": getattr(pt, "min_images", 0),
+                            "max_images": getattr(pt, "max_images", 0),
+                            "min_texts": getattr(pt, "min_texts", 0),
+                            "max_texts": getattr(pt, "max_texts", 0),
+                            "default_texts": list(getattr(pt, "default_texts", [])),
+                            "options": [],
+                        },
+                    }
+                if raw_dict.get("key"):
+                    templates.append(self._parse_rs_info(raw_dict))
+            except Exception:
+                continue
+        return templates
+
     @staticmethod
-    def _parse_rs_info(raw: dict[str, Any], fallback_key: str = "") -> MemeTemplateInfo:
+    def _extract_parser_flags(raw_pf: Any, opt_name: str) -> list[str]:
+        flags: list[str] = []
+        if isinstance(raw_pf, dict):
+            if raw_pf.get("long") and opt_name:
+                flags.append(opt_name)
+            for sa in raw_pf.get("short_aliases") or []:
+                if sa:
+                    flags.append(str(sa))
+            for la in raw_pf.get("long_aliases") or []:
+                if la:
+                    flags.append(str(la))
+        elif isinstance(raw_pf, list):
+            flags.extend(str(f) for f in raw_pf if f)
+        return flags
+
+    @classmethod
+    def _parse_rs_info(cls, raw: dict[str, Any], fallback_key: str = "") -> MemeTemplateInfo:
         key = str(raw.get("key") or fallback_key)
-        params = raw.get("params_type") or raw.get("params") or {}
+        params = raw.get("params") or raw.get("params_type") or {}
         raw_options = params.get("options") or raw.get("options") or []
         parsed_opts: list[MemeOptionSpec] = []
         for opt in raw_options:
@@ -344,16 +453,17 @@ class MemeService:
                 norm_type = "float"
             else:
                 norm_type = "string"
+            opt_name = str(opt.get("name") or "")
             parsed_opts.append(
                 MemeOptionSpec(
-                    name=str(opt.get("name") or ""),
+                    name=opt_name,
                     type=norm_type,  # type: ignore[arg-type]
                     description=str(opt.get("description") or ""),
                     default=opt.get("default"),
                     choices=[str(c) for c in (opt.get("choices") or [])],
                     minimum=opt.get("minimum"),
                     maximum=opt.get("maximum"),
-                    parser_flags=[str(f) for f in (opt.get("parser_flags") or [])],
+                    parser_flags=cls._extract_parser_flags(opt.get("parser_flags"), opt_name),
                 )
             )
         return MemeTemplateInfo(
@@ -638,9 +748,10 @@ class MemeService:
             accts.append(fallback_sender)
 
         # Resolve images: explicit uploads first, then HD Lanczos avatars for equivalence groups
+        # Each tuple stores (display_name, png_bytes) so meme-generator-rs receives real member names
         image_payloads: list[tuple[str, bytes]] = []
         for idx, raw in enumerate(extra_images or []):
-            image_payloads.append((f"img_{idx}.png", raw))
+            image_payloads.append((f"image_{idx + 1}", raw))
 
         for acct in accts:
             if len(image_payloads) >= max(1, tpl.max_images):
@@ -650,7 +761,8 @@ class MemeService:
                 avatar_img = self._make_fallback_avatar(acct, 256)
             buf = io.BytesIO()
             avatar_img.save(buf, format="PNG")
-            image_payloads.append((f"{acct}.png", buf.getvalue()))
+            disp = self.identity.get_display_name(acct, fallback=acct)
+            image_payloads.append((disp, buf.getvalue()))
 
         # Ensure min_images satisfied (fill with fallback sender or generic avatar)
         while len(image_payloads) < tpl.min_images:
@@ -658,7 +770,8 @@ class MemeService:
             avatar_img = self.identity.load_avatar_image(acct, size=256) or self._make_fallback_avatar(acct, 256)
             buf = io.BytesIO()
             avatar_img.save(buf, format="PNG")
-            image_payloads.append((f"{acct}.png", buf.getvalue()))
+            disp = self.identity.get_display_name(acct, fallback=acct)
+            image_payloads.append((disp, buf.getvalue()))
 
         final_texts = self.autofill_missing_texts(
             tpl,
@@ -676,6 +789,16 @@ class MemeService:
                     final_texts,
                     final_opts,
                 )
+            if self.active_backend == "inprocess":
+                return await asyncio.to_thread(
+                    self._render_inprocess_sync,
+                    tpl,
+                    image_payloads,
+                    final_texts,
+                    final_opts,
+                )
+            if self.active_backend == "py_http":
+                return await self._render_py_http_meme(tpl, image_payloads, final_texts, final_opts)
             return await self._render_rs_meme(tpl, image_payloads, final_texts, final_opts)
 
     @staticmethod
@@ -684,8 +807,21 @@ class MemeService:
         for opt in tpl.options:
             if opt.default is not None:
                 merged[opt.name] = opt.default
-        merged.update(overrides)
+        for k, v in overrides.items():
+            if v is not None:
+                merged[k] = v
         return merged
+
+    @staticmethod
+    def _detect_ext(data: bytes, content_type: str = "") -> str:
+        ct = (content_type or "").lower()
+        if "gif" in ct or data.startswith((b"GIF87a", b"GIF89a")):
+            return ".gif"
+        if "webp" in ct or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+            return ".webp"
+        if "jpeg" in ct or "jpg" in ct or data.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+        return ".png"
 
     async def _render_rs_meme(
         self,
@@ -694,23 +830,108 @@ class MemeService:
         texts: list[str],
         options: dict[str, Any],
     ) -> Path:
+        """Render via official meme-generator-rs HTTP API:
+        1) POST /image/upload/multipart -> {image_id}
+        2) POST /memes/{key} JSON {images:[{name,id}], texts, options} -> {image_id}
+        3) GET /image/{image_id} -> binary image bytes
+        """
         base = self.config_mgr.config.meme_engine.base_url.rstrip("/")
         timeout = self.config_mgr.config.meme_engine.timeout_seconds
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-            files = [("images", (name, data, "image/png")) for name, data in image_payloads]
-            data_fields: list[tuple[str, str]] = [("texts", t) for t in texts]
-            if options:
-                data_fields.append(("args", json.dumps(options, ensure_ascii=False)))
+            uploaded_refs: list[dict[str, str]] = []
+            for idx, (disp_name, data) in enumerate(image_payloads):
+                up = await client.post(
+                    f"{base}/image/upload/multipart",
+                    files={"file": (f"img_{idx}.png", data, "image/png")},
+                )
+                if not up.is_success:
+                    raise RuntimeError(f"meme-generator-rs 上传图片失败 ({up.status_code}): {up.text[:200]}")
+                img_id = str(up.json().get("image_id") or "")
+                if not img_id:
+                    raise RuntimeError("meme-generator-rs 上传图片未返回 image_id")
+                uploaded_refs.append({"name": disp_name or f"user_{idx + 1}", "id": img_id})
 
-            resp = await client.post(f"{base}/memes/{tpl.key}", files=files, data=data_fields)
+            req_json = {
+                "images": uploaded_refs,
+                "texts": texts,
+                "options": options,
+            }
+            resp = await client.post(f"{base}/memes/{tpl.key}", json=req_json)
             if not resp.is_success:
                 raise RuntimeError(f"meme-generator-rs 渲染失败 ({resp.status_code}): {resp.text[:200]}")
 
             ctype = resp.headers.get("content-type", "")
-            ext = ".gif" if "gif" in ctype else ".webp" if "webp" in ctype else ".png"
+            if "application/json" in ctype.lower():
+                result_id = str(resp.json().get("image_id") or "")
+                if not result_id:
+                    raise RuntimeError(f"meme-generator-rs 渲染响应缺少 image_id: {resp.text[:200]}")
+                img_resp = await client.get(f"{base}/image/{result_id}")
+                if not img_resp.is_success:
+                    raise RuntimeError(f"meme-generator-rs 获取渲染图失败 ({img_resp.status_code})")
+                img_bytes = img_resp.content
+                img_ctype = img_resp.headers.get("content-type", "")
+            else:
+                img_bytes = resp.content
+                img_ctype = ctype
+
+            ext = self._detect_ext(img_bytes, img_ctype)
             out = self.media_store.make_temp_output_path(f"meme_{tpl.key}", ext)
-            out.write_bytes(resp.content)
+            out.write_bytes(img_bytes)
             return out
+
+    async def _render_py_http_meme(
+        self,
+        tpl: MemeTemplateInfo,
+        image_payloads: list[tuple[str, bytes]],
+        texts: list[str],
+        options: dict[str, Any],
+    ) -> Path:
+        """Render via legacy Python meme-generator FastAPI server (POST /memes/{key}/ multipart)."""
+        base = self.config_mgr.config.meme_engine.base_url.rstrip("/")
+        timeout = self.config_mgr.config.meme_engine.timeout_seconds
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            files = [("images", (f"img_{i}.png", data, "image/png")) for i, (_, data) in enumerate(image_payloads)]
+            data_fields: list[tuple[str, str]] = [("texts", t) for t in texts]
+            if options:
+                data_fields.append(("args", json.dumps(options, ensure_ascii=False)))
+
+            resp = await client.post(f"{base}/memes/{tpl.key}/", files=files, data=data_fields, follow_redirects=True)
+            if not resp.is_success:
+                raise RuntimeError(f"meme-generator (Python HTTP) 渲染失败 ({resp.status_code}): {resp.text[:200]}")
+
+            img_bytes = resp.content
+            ext = self._detect_ext(img_bytes, resp.headers.get("content-type", ""))
+            out = self.media_store.make_temp_output_path(f"meme_{tpl.key}", ext)
+            out.write_bytes(img_bytes)
+            return out
+
+    def _render_inprocess_sync(
+        self,
+        tpl: MemeTemplateInfo,
+        image_payloads: list[tuple[str, bytes]],
+        texts: list[str],
+        options: dict[str, Any],
+    ) -> Path:
+        """Optional in-process call if meme_generator is installed directly in the current Python venv."""
+        import meme_generator  # type: ignore[import-not-found]
+
+        meme = meme_generator.get_meme(tpl.key)
+        if meme is None:
+            raise RuntimeError(f"进程内未找到表情模板: {tpl.key}")
+
+        if hasattr(meme, "generate"):
+            # meme_generator_py (Rust Python bindings)
+            rs_images = [meme_generator.Image(name=n, data=d) for n, d in image_payloads]
+            raw = meme.generate(rs_images, texts, options)
+        else:
+            # Legacy Python meme_generator callable
+            raw_res = meme(images=[d for _, d in image_payloads], texts=texts, args=options)
+            raw = raw_res.getvalue() if hasattr(raw_res, "getvalue") else bytes(raw_res)
+
+        ext = self._detect_ext(raw)
+        out = self.media_store.make_temp_output_path(f"meme_{tpl.key}", ext)
+        out.write_bytes(raw)
+        return out
 
     @staticmethod
     def _make_fallback_avatar(label: str, size: int = 256) -> Image.Image:
@@ -844,19 +1065,37 @@ class MemeService:
         tpl = self.get_template(key)
         if not tpl:
             raise ValueError(f"未找到表情模板: {key}")
-        cache_path = self.preview_dir / f"{key}.png"
-        max_age = self.config_mgr.config.meme_engine.preview_cache_hours * 3600
-        if not force_rebuild and cache_path.exists() and (time.time() - cache_path.stat().st_mtime) < max_age:
-            return cache_path
 
-        if not self.using_mock and not tpl.is_mock:
+        max_age = self.config_mgr.config.meme_engine.preview_cache_hours * 3600
+        if not force_rebuild:
+            for ext in (".gif", ".webp", ".png", ".jpg"):
+                candidate = self.preview_dir / f"{key}{ext}"
+                if candidate.exists() and (time.time() - candidate.stat().st_mtime) < max_age:
+                    return candidate
+
+        if not self.using_mock and not tpl.is_mock and self.active_backend in ("rs_http", "py_http"):
             base = self.config_mgr.config.meme_engine.base_url.rstrip("/")
             try:
-                async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
                     resp = await client.get(f"{base}/memes/{key}/preview")
                     if resp.is_success:
-                        cache_path.write_bytes(resp.content)
-                        return cache_path
+                        ctype = resp.headers.get("content-type", "")
+                        if "application/json" in ctype.lower():
+                            img_id = str(resp.json().get("image_id") or "")
+                            if img_id:
+                                img_resp = await client.get(f"{base}/image/{img_id}")
+                                if img_resp.is_success:
+                                    img_bytes = img_resp.content
+                                    ext = self._detect_ext(img_bytes, img_resp.headers.get("content-type", ""))
+                                    out = self.preview_dir / f"{key}{ext}"
+                                    out.write_bytes(img_bytes)
+                                    return out
+                        else:
+                            img_bytes = resp.content
+                            ext = self._detect_ext(img_bytes, ctype)
+                            out = self.preview_dir / f"{key}{ext}"
+                            out.write_bytes(img_bytes)
+                            return out
             except Exception:
                 pass
 
@@ -865,8 +1104,9 @@ class MemeService:
             accounts=["demo_a", "demo_b"][: max(1, tpl.min_images)],
             texts=tpl.default_texts[: max(1, tpl.min_texts)] if tpl.default_texts else [],
         )
-        cache_path.write_bytes(rendered.read_bytes())
-        return cache_path
+        out = self.preview_dir / f"{key}{rendered.suffix or '.png'}"
+        out.write_bytes(rendered.read_bytes())
+        return out
 
     async def rebuild_all_previews(self) -> dict[str, int]:
         templates = self.list_templates()
@@ -927,6 +1167,9 @@ class MemeService:
     def get_status(self) -> dict[str, Any]:
         templates = self.list_templates()
         return {
+            "backend": self.config_mgr.config.meme_engine.backend,
+            "active_backend": self.active_backend,
+            "engine_version": self.engine_version,
             "base_url": self.config_mgr.config.meme_engine.base_url,
             "mock_mode": self.config_mgr.config.meme_engine.mock_mode,
             "using_mock": self.using_mock,

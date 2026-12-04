@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class EventSender(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     user_id: str = ""
     nickname: str = ""
     avatar_path: str = ""
 
 
 class EventReplyTo(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     message_id: str = ""
     sender_id: str = ""
     sender_nickname: str = ""
@@ -25,7 +29,10 @@ class EventReplyTo(BaseModel):
 
 
 class EventSegment(BaseModel):
-    type: Literal["text", "image", "at"]
+    model_config = ConfigDict(extra="allow")
+
+    # Accepts text/image/at as well as rich-media types such as file, merge, video, etc.
+    type: str = "text"
     text: str = ""
     file_path: str = ""
     url: str = ""
@@ -34,6 +41,8 @@ class EventSegment(BaseModel):
 
 
 class BridgeEvent(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     event_id: str = ""
     event_type: str = "message"
     timestamp: int = 0
@@ -66,6 +75,7 @@ class OutboundAction(BaseModel):
     text: str = ""
     file_path: str = ""
     message_id: str = ""
+    need_id: bool = False
     echo: str = ""
     meta: dict[str, Any] = Field(default_factory=dict)
 

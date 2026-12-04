@@ -26,6 +26,10 @@ interface ConfigData {
     ws_url: string;
     ops_base_url: string;
     min_send_interval_ms: number;
+    ops_endpoints: {
+      restart_upstream_confirm: boolean;
+      restart_upstream_exe_path: string;
+    };
   };
   governance: {
     admin_accounts: string[];
@@ -58,6 +62,7 @@ interface ConfigData {
     similar_action: 'warn_skip' | 'warn_save';
   };
   meme_engine: {
+    backend: 'auto' | 'rs_http' | 'py_http' | 'inprocess';
     base_url: string;
     mock_mode: 'auto' | 'always' | 'never';
     random_avoid_recent: number;
@@ -328,12 +333,55 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
             />
           </div>
           <div>
-            <label className="c-label">表情引擎地址 (meme-generator-rs)</label>
+            <label className="c-label">重启上游可选程序路径（Bridge 未预配时填写）</label>
             <input
               className="c-input"
-              value={cfg.meme_engine.base_url}
-              onChange={(e) => setCfg({ ...cfg, meme_engine: { ...cfg.meme_engine, base_url: e.target.value } })}
+              value={cfg.bridge.ops_endpoints?.restart_upstream_exe_path || ''}
+              placeholder="留空则使用 Bridge 默认配置"
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  bridge: {
+                    ...cfg.bridge,
+                    ops_endpoints: {
+                      ...cfg.bridge.ops_endpoints,
+                      restart_upstream_exe_path: e.target.value,
+                    },
+                  },
+                })
+              }
             />
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '0.9fr 1.3fr', gap: 10 }}>
+            <div>
+              <label className="c-label">表情引擎后端</label>
+              <select
+                className="c-select"
+                value={cfg.meme_engine.backend || 'auto'}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    meme_engine: {
+                      ...cfg.meme_engine,
+                      backend: e.target.value as 'auto' | 'rs_http' | 'py_http' | 'inprocess',
+                    },
+                  })
+                }
+              >
+                <option value="auto">auto（自动识别）</option>
+                <option value="rs_http">rs_http（Rust 2233）</option>
+                <option value="py_http">py_http（Python 2233）</option>
+                <option value="inprocess">inprocess（进程内）</option>
+              </select>
+            </div>
+            <div>
+              <label className="c-label">表情引擎地址 (meme-generator-rs)</label>
+              <input
+                className="c-input"
+                value={cfg.meme_engine.base_url}
+                onChange={(e) => setCfg({ ...cfg, meme_engine: { ...cfg.meme_engine, base_url: e.target.value } })}
+              />
+            </div>
           </div>
           <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
             <div style={{ flex: 1 }}>

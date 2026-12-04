@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from typing import Any
+
+from fastapi import APIRouter, Body, HTTPException, Request
 
 from bot_core import __version__
 
@@ -37,11 +39,15 @@ async def get_health_overview(request: Request):
 
 
 @router.post("/bridge-ops/{operation}")
-async def proxy_bridge_ops(request: Request, operation: str):
+async def proxy_bridge_ops(
+    request: Request,
+    operation: str,
+    body: dict[str, Any] | None = Body(default=None),
+):
     """Proxy all 5 configurable Bridge HTTP ops controls: status/health/reload/reconnect/restart_upstream."""
     request.app.state.auth.require_admin(request)
     rt = request.app.state.runtime
     try:
-        return await rt.bridge.call_ops(operation)
+        return await rt.bridge.call_ops(operation, extra_body=body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

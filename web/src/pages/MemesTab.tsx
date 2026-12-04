@@ -31,6 +31,9 @@ interface MemeItem {
 }
 
 interface MemeEngineStatus {
+  backend?: string;
+  active_backend?: string;
+  engine_version?: string;
   base_url: string;
   mock_mode: string;
   using_mock: boolean;
@@ -224,7 +227,15 @@ export const MemesTab: React.FC<MemesTabProps> = ({ isAdmin, onToast }) => {
           <div className="metric-card">
             <div className="metric-label">引擎模式</div>
             <div className={`metric-value ${status.using_mock ? 'warm' : 'brand'}`} style={{ fontSize: 18 }}>
-              {status.using_mock ? '离线 Mock' : 'meme-generator-rs'}
+              {status.using_mock
+                ? '离线 Mock'
+                : status.active_backend === 'py_http'
+                  ? 'Python HTTP'
+                  : status.active_backend === 'inprocess'
+                    ? '进程内直调'
+                    : status.engine_version
+                      ? `RS ${status.engine_version}`
+                      : 'meme-generator-rs'}
             </div>
           </div>
           <div className="metric-card">

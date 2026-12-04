@@ -51,6 +51,10 @@ echo_field = "echo"
 action_send_text = "send_text"
 action_send_image = "send_image"
 action_recall = "recall"
+# 需要获取回执 message_id（如超额提示自动撤回）时附加的字段名；留空表示不附加
+need_id_field = "need_id"
+# 是否所有下行发送均强制附带 need_id=true（默认仅自动撤回类消息附带）
+always_send_need_id = false
 # 回执中提取已发送消息 ID 的点分路径（兼容多种回执结构，按顺序尝试）
 receipt_message_id_paths = ["data.message_id", "message_id", "result.message_id"]
 
@@ -61,6 +65,9 @@ health = "/health"
 reload = "/reload"
 reconnect = "/reconnect"
 restart_upstream = "/restart_upstream"
+# 调用 restart_upstream 时附带 confirm=true 及可选 exe_path（若 Bridge 端未预配 ops.exe_path，可在私有的 data/config.toml 中填写）
+restart_upstream_confirm = true
+restart_upstream_exe_path = ""
 
 [governance]
 # 管理员账号白名单（支持等价组自动匹配）
@@ -148,7 +155,9 @@ max_animated_frames = 60
 avatar_size = 72
 
 [meme_engine]
-# 本地 meme-generator-rs 服务地址
+# 引擎后端模式："auto"（自动探测 Rust meme-generator-rs HTTP 或 Python HTTP）、"rs_http"、"py_http"、"inprocess"
+backend = "auto"
+# 本地 meme-generator-rs HTTP 服务地址
 base_url = "http://127.0.0.1:2233"
 # 请求超时（秒）
 timeout_seconds = 20.0

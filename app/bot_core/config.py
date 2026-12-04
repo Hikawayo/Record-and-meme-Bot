@@ -39,6 +39,8 @@ class BridgeProtocolSection(BaseModel):
     action_send_text: str = "send_text"
     action_send_image: str = "send_image"
     action_recall: str = "recall"
+    need_id_field: str = "need_id"
+    always_send_need_id: bool = False
     receipt_message_id_paths: list[str] = Field(
         default_factory=lambda: ["data.message_id", "message_id", "result.message_id"]
     )
@@ -50,6 +52,8 @@ class BridgeOpsEndpointsSection(BaseModel):
     reload: str = "/reload"
     reconnect: str = "/reconnect"
     restart_upstream: str = "/restart_upstream"
+    restart_upstream_confirm: bool = True
+    restart_upstream_exe_path: str = ""
 
 
 class BridgeSection(BaseModel):
@@ -141,6 +145,7 @@ class CardRendererSection(BaseModel):
 
 
 class MemeEngineSection(BaseModel):
+    backend: Literal["auto", "rs_http", "py_http", "inprocess"] = "auto"
     base_url: str = "http://127.0.0.1:2233"
     timeout_seconds: float = 20.0
     mock_mode: Literal["auto", "always", "never"] = "auto"

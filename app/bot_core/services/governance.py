@@ -173,6 +173,7 @@ class GovernanceService:
         msg_id = await self.bridge.send_text(
             chat_id,
             notice,
+            need_id=True,
             source=source,
             meta={"auto_recall": True},
         )

@@ -80,9 +80,13 @@ export const HealthTab: React.FC<HealthTabProps> = ({ onToast }) => {
   }, [loadHealth]);
 
   const callBridgeOps = async (op: string) => {
+    if (op === 'restart_upstream' && !window.confirm('确认重启上游通道进程？')) {
+      return;
+    }
     setOpsBusy(op);
     try {
-      const res = await apiJson<Record<string, unknown>>(`/api/health/bridge-ops/${op}`, 'POST');
+      const payload = op === 'restart_upstream' ? { confirm: true } : undefined;
+      const res = await apiJson<Record<string, unknown>>(`/api/health/bridge-ops/${op}`, 'POST', payload);
       setOpsResult(res);
       onToast(res.ok ? `Bridge ${op} 执行成功` : `Bridge ${op} 未响应`);
     } catch (err) {

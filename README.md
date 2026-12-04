@@ -65,11 +65,16 @@
 }
 ```
 
-- **下行动作**：统一通过同一 WS 通道发送 `send_text`、`send_image`（仅本地绝对路径）、`recall`；外层信封键名（`action_field` / `params_field` / `echo_field`）与回执 `message_id` 提取路径均可在 `data/config.toml` 的 `[bridge.protocol]` 中自由覆写。
+- **下行动作**：统一通过同一 WS 通道发送 `send_text`、`send_image`（仅本地绝对路径）、`recall`；外层信封键名（`action_field` / `params_field` / `echo_field`）、`need_id_field`（自动撤回场景按需请求回执 `message_id`）与回执提取路径均可在 `data/config.toml` 的 `[bridge.protocol]` 中自由覆写。
+- **富媒体段兼容**：`segments[].type` 除标准 `text` / `image` / `at` 外，原生透传忽略 `file` / `merge` 等扩展段，不丢弃同条消息中的合法文本与指令。
 
 ### 2. 本地 HTTP 运维接口（默认 `http://127.0.0.1:4091`）
 
-在 `[bridge.ops_endpoints]` 中配置 5 个运维路径：`status`、`health`、`reload`、`reconnect`、`restart_upstream`，可在 Web 后台「健康」Tab 一键调用。
+在 `[bridge.ops_endpoints]` 中配置 5 个运维路径：`status`、`health`、`reload`、`reconnect`、`restart_upstream`（调用 `restart_upstream` 时自动携带 `{"confirm": true}` 及可选的 `exe_path`），可在 Web 后台「健康」Tab 一键调用。
+
+### 3. 本地表情包引擎（推荐 `meme-generator-rs` 独立 HTTP 服务）
+
+推荐直接运行 [`MemeCrafters/meme-generator-rs`](https://github.com/MemeCrafters/meme-generator-rs) 的 `meme-generator-server`（默认监听 `http://127.0.0.1:2233`），启动时自动探测 `/meme/version` 并对接其 `POST /image/upload/multipart` → `POST /memes/{key}` → `GET /image/{id}` 完整协议；同时也兼容 Python 版 `meme-generator` HTTP（`meme run`）及可选的进程内模式（`[meme_engine] backend = "inprocess"`）。
 
 ---
 

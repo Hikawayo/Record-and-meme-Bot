@@ -99,8 +99,12 @@ class BridgeClient:
             payload["chat_id"] = action.chat_id
         if action.action == "send_text":
             payload["text"] = action.text
+            if proto.need_id_field and (action.need_id or proto.always_send_need_id):
+                payload[proto.need_id_field] = True
         elif action.action == "send_image":
             payload["file_path"] = action.file_path
+            if proto.need_id_field and (action.need_id or proto.always_send_need_id):
+                payload[proto.need_id_field] = True
         elif action.action == "recall":
             payload["message_id"] = action.message_id
 
@@ -159,17 +163,33 @@ class BridgeClient:
         await self._queue.put(_QueuedSend(action=action, future=fut, source=source))
         return await fut
 
-    async def send_text(self, chat_id: str, text: str, *, source: str = "bridge", meta: dict[str, Any] | None = None) -> str:
+    async def send_text(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        need_id: bool = False,
+        source: str = "bridge",
+        meta: dict[str, Any] | None = None,
+    ) -> str:
         return await self.enqueue_action(
-            OutboundAction(action="send_text", chat_id=chat_id, text=text, meta=meta or {}),
+            OutboundAction(action="send_text", chat_id=chat_id, text=text, need_id=need_id, meta=meta or {}),
             source=source,
         )
 
     async def send_image(
-        self, chat_id: str, file_path: str, *, source: str = "bridge", meta: dict[str, Any] | None = None
+        self,
+        chat_id: str,
+        file_path: str,
+        *,
+        need_id: bool = False,
+        source: str = "bridge",
+        meta: dict[str, Any] | None = None,
     ) -> str:
         return await self.enqueue_action(
-            OutboundAction(action="send_image", chat_id=chat_id, file_path=file_path, meta=meta or {}),
+            OutboundAction(
+                action="send_image", chat_id=chat_id, file_path=file_path, need_id=need_id, meta=meta or {}
+            ),
             source=source,
         )
 
@@ -305,7 +325,22 @@ class BridgeClient:
     # HTTP Ops Endpoints (5 configurable endpoints: status/health/reload/reconnect/restart_upstream)
     # ------------------------------------------------------------------
 
-    async def call_ops(self, operation: str) -> dict[str, Any]:
+    def build_ops_request_body(
+        self, operation: str, extra_body: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        endpoints = self.config_mgr.config.bridge.ops_endpoints
+        payload: dict[str, Any] = {}
+        if operation == "restart_upstream":
+            payload["confirm"] = bool(endpoints.restart_upstream_confirm)
+            if endpoints.restart_upstream_exe_path.strip():
+                payload["exe_path"] = endpoints.restart_upstream_exe_path.strip()
+        if extra_body:
+            for k, v in extra_body.items():
+                if v is not None and v != "":
+                    payload[k] = v
+        return payload or None
+
+    async def call_ops(self, operation: str, extra_body: dict[str, Any] | None = None) -> dict[str, Any]:
         cfg = self.config_mgr.config.bridge
         endpoints = cfg.ops_endpoints
         path_map = {
@@ -319,9 +354,10 @@ class BridgeClient:
             raise ValueError(f"Unsupported bridge ops operation: {operation}")
         method, path = path_map[operation]
         url = f"{cfg.ops_base_url.rstrip('/')}/{path.lstrip('/')}"
+        json_body = self.build_ops_request_body(operation, extra_body) if method == "POST" else None
         try:
             async with httpx.AsyncClient(timeout=cfg.ops_timeout_seconds, trust_env=False) as client:
-                resp = await client.request(method, url)
+                resp = await client.request(method, url, json=json_body)
                 try:
                     body = resp.json()
                 except Exception:
