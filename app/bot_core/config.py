@@ -1,0 +1,339 @@
+"""Centralized TOML configuration management with backup and hot-reload support."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import tomllib
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import tomlkit
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
+
+
+class AppSection(BaseModel):
+    data_dir: str = "data"
+    db_filename: str = "bot.db"
+    debug_mode: bool = True
+    dry_run: bool = False
+    log_level: str = "INFO"
+
+
+class WebAdminSection(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8080
+    admin_password: str = "change-me-in-data-config"
+    allow_debug_quick_admin: bool = True
+    session_ttl_hours: int = 72
+
+
+class BridgeProtocolSection(BaseModel):
+    action_field: str = "action"
+    params_field: str = "params"
+    echo_field: str = "echo"
+    action_send_text: str = "send_text"
+    action_send_image: str = "send_image"
+    action_recall: str = "recall"
+    receipt_message_id_paths: list[str] = Field(
+        default_factory=lambda: ["data.message_id", "message_id", "result.message_id"]
+    )
+
+
+class BridgeOpsEndpointsSection(BaseModel):
+    status: str = "/status"
+    health: str = "/health"
+    reload: str = "/reload"
+    reconnect: str = "/reconnect"
+    restart_upstream: str = "/restart_upstream"
+
+
+class BridgeSection(BaseModel):
+    enabled: bool = True
+    ws_url: str = "ws://127.0.0.1:4090/events"
+    ops_base_url: str = "http://127.0.0.1:4091"
+    min_send_interval_ms: int = 6000
+    reconnect_min_seconds: float = 1.0
+    reconnect_max_seconds: float = 60.0
+    ops_timeout_seconds: float = 8.0
+    protocol: BridgeProtocolSection = Field(default_factory=BridgeProtocolSection)
+    ops_endpoints: BridgeOpsEndpointsSection = Field(default_factory=BridgeOpsEndpointsSection)
+
+
+class GovernanceSection(BaseModel):
+    admin_accounts: list[str] = Field(default_factory=lambda: ["u004"])
+    collection_group_whitelist: list[str] = Field(default_factory=list)
+    dedup_window_size: int = 2000
+    max_message_age_seconds: int = 180
+    group_cooldown_seconds: int = 2
+    quiet_hours_start: str = ""
+    quiet_hours_end: str = ""
+    meme_quota_limit: int = 5
+    meme_quota_window_seconds: int = 300
+    quota_warn_recall_seconds: int = 8
+
+
+class CommandsSection(BaseModel):
+    prefixes: list[str] = Field(default_factory=lambda: ["/"])
+    record_synonyms: list[str] = Field(
+        default_factory=lambda: [
+            "记录这个",
+            "记录这张",
+            "记下这个",
+            "记录此条",
+            "记下这条",
+            "记录一下",
+            "记住这个",
+        ]
+    )
+    pure_image_keyword: str = "纯图片"
+    custom_pool_aliases: list[str] = Field(default_factory=lambda: ["随机图片", "随机照片"])
+    leaderboard_default_limit: int = 10
+    leaderboard_show_hits: bool = True
+
+
+class IdentityRule(BaseModel):
+    name: str = "rule"
+    pattern: str
+    replace: str = r"\1"
+
+
+class IdentitySection(BaseModel):
+    normalize_lowercase: bool = True
+    rules: list[IdentityRule] = Field(
+        default_factory=lambda: [
+            IdentityRule(
+                name="strip_single_letter_prefix_keep_leading_zeros",
+                pattern=r"^[a-z]?(\d{3,})$",
+                replace=r"\1",
+            ),
+            IdentityRule(
+                name="keep_alnum_prefixed_id",
+                pattern=r"^([a-z]{1,2}\d{3,})$",
+                replace=r"\1",
+            ),
+        ]
+    )
+
+
+class MediaSection(BaseModel):
+    thumbnail_max_size: int = 420
+    temp_ttl_hours: int = 12
+    phash_replace_threshold: int = 6
+    dhash_replace_threshold: int = 6
+    phash_similar_threshold: int = 10
+    dhash_similar_threshold: int = 10
+    hd_area_ratio: float = 1.15
+    hd_size_ratio: float = 1.25
+    similar_action: Literal["warn_skip", "warn_save"] = "warn_skip"
+
+
+class CardRendererSection(BaseModel):
+    font_path: str = ""
+    min_width: int = 460
+    max_width: int = 760
+    max_animated_frames: int = 60
+    avatar_size: int = 72
+
+
+class MemeEngineSection(BaseModel):
+    base_url: str = "http://127.0.0.1:2233"
+    timeout_seconds: float = 20.0
+    mock_mode: Literal["auto", "always", "never"] = "auto"
+    random_avoid_recent: int = 8
+    autofill_quote_text: bool = True
+    disabled_memes: list[str] = Field(default_factory=list)
+    preview_cache_hours: int = 168
+
+
+class AppConfig(BaseModel):
+    app: AppSection = Field(default_factory=AppSection)
+    web_admin: WebAdminSection = Field(default_factory=WebAdminSection)
+    bridge: BridgeSection = Field(default_factory=BridgeSection)
+    governance: GovernanceSection = Field(default_factory=GovernanceSection)
+    commands: CommandsSection = Field(default_factory=CommandsSection)
+    identity: IdentitySection = Field(default_factory=IdentitySection)
+    media: MediaSection = Field(default_factory=MediaSection)
+    card_renderer: CardRendererSection = Field(default_factory=CardRendererSection)
+    meme_engine: MemeEngineSection = Field(default_factory=MemeEngineSection)
+
+
+def _deep_update_toml(doc: Any, data: dict[str, Any]) -> None:
+    """Update a tomlkit document in-place while preserving existing comments."""
+    for key, value in data.items():
+        if isinstance(value, dict) and key in doc and isinstance(doc[key], dict):
+            _deep_update_toml(doc[key], value)
+        elif isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+            aot = tomlkit.aot()
+            for item in value:
+                tbl = tomlkit.table()
+                for k, v in item.items():
+                    tbl[k] = v
+                aot.append(tbl)
+            doc[key] = aot
+        elif isinstance(value, dict):
+            tbl = tomlkit.table()
+            _deep_update_toml(tbl, value)
+            doc[key] = tbl
+        else:
+            doc[key] = value
+
+
+class ConfigManager:
+    """Manages data/config.toml loading, comment-preserving writes, backups, and hot-reload."""
+
+    def __init__(
+        self,
+        project_root: Path,
+        config_path: Path | None = None,
+        example_path: Path | None = None,
+    ) -> None:
+        self.project_root = project_root.resolve()
+        self.example_path = (example_path or (self.project_root / "config.example.toml")).resolve()
+        self.config_path = (config_path or (self.project_root / "data" / "config.toml")).resolve()
+        self._callbacks: list[Callable[[AppConfig], Any]] = []
+        self._config: AppConfig = self._ensure_and_load()
+
+    @property
+    def config(self) -> AppConfig:
+        return self._config
+
+    @property
+    def data_dir(self) -> Path:
+        raw = Path(self._config.app.data_dir)
+        if raw.is_absolute():
+            return raw
+        return (self.project_root / raw).resolve()
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / self._config.app.db_filename
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.data_dir / "backups"
+
+    def ensure_runtime_dirs(self) -> None:
+        for sub in (
+            "",
+            "images",
+            "coll_uploads",
+            "avatars",
+            "meme_avatars",
+            "temp",
+            "thumbnails",
+            "meme_previews",
+            "backups",
+        ):
+            target = self.data_dir / sub if sub else self.data_dir
+            target.mkdir(parents=True, exist_ok=True)
+
+    def _ensure_and_load(self) -> AppConfig:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.config_path.exists():
+            if self.example_path.exists():
+                shutil.copy2(self.example_path, self.config_path)
+                logger.info("Initialized %s from %s", self.config_path, self.example_path)
+            else:
+                default_cfg = AppConfig()
+                doc = tomlkit.document()
+                _deep_update_toml(doc, default_cfg.model_dump())
+                self.config_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+        return self._read_disk()
+
+    def _read_disk(self) -> AppConfig:
+        raw_bytes = self.config_path.read_bytes()
+        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
+        return AppConfig.model_validate(parsed)
+
+    def register_reload_callback(self, cb: Callable[[AppConfig], Any]) -> None:
+        self._callbacks.append(cb)
+
+    def _notify_callbacks(self) -> None:
+        for cb in self._callbacks:
+            try:
+                cb(self._config)
+            except Exception:
+                logger.exception("Error in config reload callback %s", cb)
+
+    def reload(self) -> AppConfig:
+        self._config = self._read_disk()
+        self.ensure_runtime_dirs()
+        self._notify_callbacks()
+        return self._config
+
+    def create_backup(self, tag: str = "manual") -> Path:
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_file = self.backup_dir / f"config_{tag}_{ts}.toml"
+        shutil.copy2(self.config_path, backup_file)
+        # Keep latest 20 config backups
+        backups = sorted(self.backup_dir.glob("config_*.toml"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in backups[20:]:
+            stale.unlink(missing_ok=True)
+        return backup_file
+
+    def list_backups(self) -> list[dict[str, Any]]:
+        if not self.backup_dir.exists():
+            return []
+        items = []
+        for path in sorted(self.backup_dir.glob("config_*.toml"), key=lambda p: p.stat().st_mtime, reverse=True):
+            stat = path.stat()
+            items.append(
+                {
+                    "filename": path.name,
+                    "size": stat.st_size,
+                    "modified_at": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            )
+        return items
+
+    def restore_backup(self, filename: str) -> AppConfig:
+        safe_name = Path(filename).name
+        target = self.backup_dir / safe_name
+        if not target.exists() or not safe_name.startswith("config_") or not safe_name.endswith(".toml"):
+            raise FileNotFoundError(f"Backup not found: {safe_name}")
+        # Validate before restoring
+        parsed = tomllib.loads(target.read_text(encoding="utf-8"))
+        validated = AppConfig.model_validate(parsed)
+        self.create_backup(tag="pre_restore")
+        shutil.copy2(target, self.config_path)
+        self._config = validated
+        self.ensure_runtime_dirs()
+        self._notify_callbacks()
+        return self._config
+
+    def update(self, new_data: dict[str, Any], *, backup: bool = True) -> AppConfig:
+        merged_dict = self._config.model_dump()
+        self._merge_dict(merged_dict, new_data)
+        validated = AppConfig.model_validate(merged_dict)
+
+        if backup and self.config_path.exists():
+            self.create_backup(tag="auto")
+
+        if self.config_path.exists():
+            doc = tomlkit.parse(self.config_path.read_text(encoding="utf-8"))
+        else:
+            doc = tomlkit.document()
+
+        _deep_update_toml(doc, validated.model_dump())
+        tmp_path = self.config_path.with_suffix(".toml.tmp")
+        tmp_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+        tmp_path.replace(self.config_path)
+
+        self._config = validated
+        self.ensure_runtime_dirs()
+        self._notify_callbacks()
+        return self._config
+
+    @staticmethod
+    def _merge_dict(base: dict[str, Any], patch: dict[str, Any]) -> None:
+        for k, v in patch.items():
+            if isinstance(v, dict) and isinstance(base.get(k), dict):
+                ConfigManager._merge_dict(base[k], v)
+            else:
+                base[k] = v

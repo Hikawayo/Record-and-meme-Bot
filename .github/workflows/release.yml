@@ -1,0 +1,91 @@
+name: Build & Package Release ZIP
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Sanitization & Backend Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt pytest pytest-asyncio
+
+      - name: Run open-source sanitization check
+        run: python scripts/check_sanitization.py
+
+      - name: Run pytest suite
+        run: pytest -v
+
+  package:
+    name: Build Web UI & Release ZIP
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Ceramic Studio Web Admin into app/web_dist
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Generate app/manifest.json & Release ZIP
+        run: |
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          REQ_SHA=$(sha256sum app/requirements.txt | awk '{print $1}')
+          BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat > app/manifest.json <<EOF
+          {
+            "name": "Record-and-meme-Bot",
+            "version": "${VERSION}",
+            "commit": "${GITHUB_SHA}",
+            "built_at": "${BUILT_AT}",
+            "requirements_sha256": "${REQ_SHA}"
+          }
+          EOF
+
+          mkdir -p release_stage
+          cp -r app release_stage/app
+          cp -r scripts release_stage/scripts
+          cp config.example.toml README.md LICENSE release_stage/
+          find release_stage -name "__pycache__" -type d -exec rm -rf {} +
+
+          ZIP_NAME="Record-and-meme-Bot-${VERSION}.zip"
+          (cd release_stage && zip -r "../${ZIP_NAME}" .)
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload Release ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Record-and-meme-Bot-Release-ZIP
+          path: ${{ env.ZIP_NAME }}
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_NAME }}
+          generate_release_notes: true

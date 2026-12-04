@@ -1,0 +1,620 @@
+"""Unified command router implementing all 13 V1 chat commands with recent-message context cache."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections import OrderedDict
+from typing import Any
+
+from bot_core.config import ConfigManager
+from bot_core.models import BridgeEvent, CollectionItemModel, RecordModel
+from bot_core.services.bridge_client import BridgeClient
+from bot_core.services.card_renderer import CardRenderer
+from bot_core.services.collection_service import CollectionService
+from bot_core.services.governance import GovernanceService
+from bot_core.services.identity_service import IdentityService
+from bot_core.services.media_store import MediaStore
+from bot_core.services.meme_service import MemeService
+from bot_core.storage.database import now_sent_at_ms
+from bot_core.storage.repositories import Repository
+
+logger = logging.getLogger(__name__)
+
+
+class CommandRouter:
+    """Dispatches standard BridgeEvents across all 13 V1 commands."""
+
+    def __init__(
+        self,
+        *,
+        config_mgr: ConfigManager,
+        repo: Repository,
+        identity: IdentityService,
+        media_store: MediaStore,
+        card_renderer: CardRenderer,
+        meme_service: MemeService,
+        collection_service: CollectionService,
+        governance: GovernanceService,
+        bridge: BridgeClient,
+    ) -> None:
+        self.config_mgr = config_mgr
+        self.repo = repo
+        self.identity = identity
+        self.media_store = media_store
+        self.card_renderer = card_renderer
+        self.meme_service = meme_service
+        self.collection_service = collection_service
+        self.governance = governance
+        self.bridge = bridge
+        self._recent_messages: OrderedDict[str, BridgeEvent] = OrderedDict()
+        self._max_recent = 5000
+
+    def cache_message(self, event: BridgeEvent) -> None:
+        if not event.message_id:
+            return
+        self._recent_messages[event.message_id] = event
+        self._recent_messages.move_to_end(event.message_id)
+        while len(self._recent_messages) > self._max_recent:
+            self._recent_messages.popitem(last=False)
+
+    def get_cached_message(self, msg_id: str) -> BridgeEvent | None:
+        return self._recent_messages.get(msg_id)
+
+    def _strip_prefix(self, text: str) -> tuple[bool, str]:
+        stripped = text.strip()
+        for p in self.config_mgr.config.commands.prefixes:
+            if p and stripped.startswith(p):
+                return True, stripped[len(p) :].strip()
+        return False, stripped
+
+    async def handle_event(self, event: BridgeEvent, *, source: str = "bridge") -> dict[str, Any]:
+        """Entry point for both real Bridge WS events and offline Simulator events."""
+        if event.event_type != "message":
+            return {"handled": False, "reason": "non_message"}
+
+        # Cache every incoming message so subsequent reply_to references can recover images/timestamps
+        self.cache_message(event)
+
+        # Governance pre-checks (skip quiet-hours/stale check only for manual simulator replay if explicitly bypassed)
+        if not self.governance.check_and_mark_dedup(event.message_id):
+            return {"handled": False, "reason": "duplicate_msg_id"}
+        if source != "simulator":
+            if self.governance.is_quiet_hours():
+                return {"handled": False, "reason": "quiet_hours"}
+            if self.governance.is_stale_message(event):
+                return {"handled": False, "reason": "stale_message"}
+
+        raw_text = event.plain_text()
+        if not raw_text:
+            return {"handled": False, "reason": "empty_text"}
+
+        # 1. Reply-based record command (no prefix needed, matches configurable synonyms)
+        if event.reply_to is not None:
+            record_match = self._match_record_synonym(raw_text)
+            if record_match is not None:
+                pure_image = record_match
+                return await self._cmd_record(event, pure_image=pure_image, source=source)
+
+        has_prefix, body = self._strip_prefix(raw_text)
+        if not has_prefix or not body:
+            return {"handled": False, "reason": "no_prefix"}
+
+        parts = body.split(maxsplit=1)
+        cmd = parts[0]
+        cmd_lower = cmd.lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        # 2. /添加合集 <名称或账号> (requires reply_to)
+        if cmd == "添加合集":
+            return await self._cmd_add_collection(event, rest, source=source)
+
+        # 3. /查询 <序号或关键词> [带头] [原图]
+        if cmd == "查询":
+            return await self._cmd_query(event, rest, source=source)
+
+        # 4. /删除 <序号> (admin only)
+        if cmd == "删除":
+            return await self._cmd_delete(event, rest, source=source)
+
+        # 5. /随机图片, /随机照片, and configured custom_pool_aliases (HARD ISOLATION: custom pool ONLY)
+        custom_aliases = {a.strip().lower() for a in self.config_mgr.config.commands.custom_pool_aliases if a.strip()}
+        if cmd_lower in custom_aliases and not rest:
+            return await self._cmd_random_custom_pool(event, source=source)
+
+        # 6. /随机 or /随机 <合集名或账号>
+        if cmd == "随机":
+            if not rest:
+                return await self._cmd_random_quote_pool(event, source=source)
+            return await self._cmd_random_collection(event, rest, source=source)
+
+        # 7. /排行榜 [条数]
+        if cmd == "排行榜":
+            return await self._cmd_leaderboard(event, rest, source=source)
+
+        # 8. /help
+        if cmd_lower in ("help", "帮助"):
+            return await self._cmd_help(event, source=source)
+
+        # 9. /查余额 / /查额度 / /查限额
+        if cmd in ("查余额", "查额度", "查限额"):
+            return await self._cmd_quota(event, source=source)
+
+        # 10. /表情列表 / /表情list
+        if cmd_lower in ("表情列表", "表情list"):
+            return await self._cmd_meme_list(event, source=source)
+
+        # 11. /随机表情 [账号...] [文字]
+        if cmd == "随机表情":
+            return await self._cmd_random_meme(event, rest, source=source)
+
+        # 12. /表情 <词> [账号...] [文字]
+        if cmd == "表情":
+            return await self._cmd_explicit_meme(event, rest, source=source)
+
+        # 13. Direct /<表情词> [账号...] [文字] (silent if unmatched!)
+        return await self._cmd_direct_meme(event, cmd, rest, source=source)
+
+    def _match_record_synonym(self, text: str) -> bool | None:
+        """Return None if not a record command; True if pure_image flag present, False otherwise."""
+        cmds = self.config_mgr.config.commands
+        clean = text.strip()
+        # Allow optional prefix before synonym as well
+        for p in cmds.prefixes:
+            if p and clean.startswith(p):
+                clean = clean[len(p) :].strip()
+                break
+        pure_kw = cmds.pure_image_keyword.strip()
+        for syn in cmds.record_synonyms:
+            if clean == syn:
+                return False
+            if pure_kw and clean.startswith(syn):
+                tail = clean[len(syn) :].strip()
+                if tail == pure_kw:
+                    return True
+        return None
+
+    def _resolve_quoted_payload(self, event: BridgeEvent) -> dict[str, Any]:
+        """Combine event.reply_to with cached original message to recover image/text/sender/sent_at."""
+        assert event.reply_to is not None
+        rep = event.reply_to
+        cached = self.get_cached_message(rep.message_id) if rep.message_id else None
+
+        sender_id = rep.sender_id or (cached.sender.user_id if cached else "")
+        sender_name = rep.sender_nickname or (cached.sender.nickname if cached else "")
+        if not sender_name and sender_id:
+            sender_name = self.identity.get_display_name(sender_id)
+        sent_at = rep.sent_at or (cached.timestamp_ms() if cached else 0) or event.timestamp_ms() or now_sent_at_ms()
+
+        img_path = rep.image_path
+        img_url = rep.image_url
+        text = rep.text
+        if cached is not None:
+            imgs = cached.image_segments()
+            if imgs and not img_path and not img_url:
+                img_path = imgs[0].file_path
+                img_url = imgs[0].url
+            if not text:
+                text = cached.plain_text()
+
+        return {
+            "message_id": rep.message_id,
+            "sender_id": sender_id,
+            "sender_name": sender_name,
+            "sent_at": sent_at,
+            "image_path": img_path,
+            "image_url": img_url,
+            "text": text,
+        }
+
+    # ------------------------------------------------------------------
+    # Command Handlers
+    # ------------------------------------------------------------------
+
+    async def _cmd_record(self, event: BridgeEvent, *, pure_image: bool, source: str) -> dict[str, Any]:
+        quoted = self._resolve_quoted_payload(event)
+        no_card = 1 if pure_image else 0
+
+        if quoted["image_path"] or quoted["image_url"]:
+            try:
+                res = await self.media_store.ingest_record_image(
+                    file_path=quoted["image_path"],
+                    url=quoted["image_url"],
+                    msg_id=quoted["message_id"],
+                    sender=quoted["sender_id"],
+                    sender_name=quoted["sender_name"],
+                    group_id=event.chat_id,
+                    sent_at=quoted["sent_at"],
+                    recorder=event.sender.user_id,
+                    recorder_name=event.sender.nickname,
+                    no_card=no_card,
+                    content=quoted["text"],
+                )
+            except Exception as exc:
+                await self.bridge.send_text(event.chat_id, f"记录图片失败：{exc}", source=source)
+                return {"handled": True, "command": "record", "error": str(exc)}
+
+            self.identity.rebuild_index()
+            if res.status == "duplicate_exact":
+                msg = f"该图片已记录为 #{res.seq}（含典量 x{res.hit_count}）。"
+            elif res.status == "hd_replaced":
+                msg = f"检测到更清晰版本，已为 #{res.seq} 完成高清替换（含典量 x{res.hit_count}）。"
+            elif res.status == "similar_warning":
+                msg = f"疑似与 #{res.similar_seq} 相似，未重复入库；可发 /查询 {res.similar_seq} 查看。"
+            else:
+                suffix = "（纯图片模式，后续默认直出原图）" if pure_image else ""
+                sim_hint = f"（提示：疑似与 #{res.similar_seq} 相似）" if res.similar_seq else ""
+                msg = f"已记录 #{res.seq}{suffix}{sim_hint}"
+            await self.bridge.send_text(event.chat_id, msg, source=source)
+            return {"handled": True, "command": "record", "status": res.status, "seq": res.seq}
+
+        # Pure text quote
+        content = (quoted["text"] or "").strip()
+        if not content:
+            await self.bridge.send_text(event.chat_id, "未获取到被引用消息的文本或图片内容。", source=source)
+            return {"handled": True, "command": "record", "status": "empty"}
+
+        if quoted["message_id"]:
+            existing = self.repo.find_record_by_msg_id(quoted["message_id"])
+            if existing is not None:
+                hits = self.repo.increment_hit_count(existing.seq)
+                await self.bridge.send_text(
+                    event.chat_id,
+                    f"该语录已记录为 #{existing.seq}（含典量 x{hits}）。",
+                    source=source,
+                )
+                return {"handled": True, "command": "record", "status": "duplicate_msg", "seq": existing.seq}
+
+        rec = self.repo.create_record(
+            content=content,
+            msg_id=quoted["message_id"],
+            sender=quoted["sender_id"],
+            sender_name=quoted["sender_name"],
+            group_id=event.chat_id,
+            sent_at=quoted["sent_at"],
+            kind="text",
+            file_path="",
+            recorder=event.sender.user_id,
+            recorder_name=event.sender.nickname,
+            no_card=0,
+        )
+        self.identity.rebuild_index()
+        await self.bridge.send_text(event.chat_id, f"已记录 #{rec.seq}", source=source)
+        return {"handled": True, "command": "record", "status": "created", "seq": rec.seq}
+
+    async def _send_record_output(
+        self,
+        chat_id: str,
+        rec: RecordModel,
+        *,
+        force_card: bool = False,
+        original: bool = False,
+        source: str = "bridge",
+    ) -> None:
+        """Render and send a single image (never text+image spam to respect 6000ms pacing)."""
+        if rec.kind == "image" and rec.no_card == 1 and not force_card:
+            img_path = self.media_store.ensure_sendable_image(rec.file_path, original=original)
+            if img_path and img_path.exists():
+                await self.bridge.send_image(chat_id, str(img_path), source=source, meta={"seq": rec.seq})
+                return
+        card_path = await self.card_renderer.render_quote_card(rec, original_image=original)
+        await self.bridge.send_image(chat_id, str(card_path), source=source, meta={"seq": rec.seq})
+
+    async def _cmd_query(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
+        tokens = rest.split()
+        force_card = False
+        original = False
+        query_tokens: list[str] = []
+        for tok in tokens:
+            if tok == "带头":
+                force_card = True
+            elif tok == "原图":
+                original = True
+            else:
+                query_tokens.append(tok)
+
+        query = " ".join(query_tokens).strip()
+        if not query:
+            await self.bridge.send_text(event.chat_id, "用法：/查询 <序号或关键词> [带头] [原图]", source=source)
+            return {"handled": True, "command": "query", "status": "invalid"}
+
+        # Numeric seq lookup
+        if re.fullmatch(r"#?\d+", query):
+            seq = int(query.lstrip("#"))
+            rec = self.repo.get_record(seq)
+            if not rec:
+                await self.bridge.send_text(event.chat_id, f"未找到记录 #{seq}。", source=source)
+                return {"handled": True, "command": "query", "status": "not_found"}
+            await self._send_record_output(
+                event.chat_id, rec, force_card=force_card, original=original, source=source
+            )
+            return {"handled": True, "command": "query", "seq": rec.seq}
+
+        # Keyword lookup (sender name / equivalence group accounts / pure-text content ONLY)
+        sender_accounts = self.identity.get_group_members(query) if self.identity.is_known_account(query) else None
+        matches = self.repo.search_records_for_query(query, sender_accounts=sender_accounts, limit=10)
+        if not matches:
+            await self.bridge.send_text(event.chat_id, f"未找到与「{query}」相关的语录。", source=source)
+            return {"handled": True, "command": "query", "status": "not_found"}
+
+        chosen = matches[0]
+        await self._send_record_output(
+            event.chat_id, chosen, force_card=force_card, original=original, source=source
+        )
+        return {"handled": True, "command": "query", "seq": chosen.seq, "match_count": len(matches)}
+
+    async def _cmd_delete(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
+        if not self.governance.is_admin(event.sender.user_id):
+            await self.bridge.send_text(event.chat_id, "仅管理员可执行删除操作。", source=source)
+            return {"handled": True, "command": "delete", "status": "forbidden"}
+        clean = rest.strip().lstrip("#")
+        if not clean.isdigit():
+            await self.bridge.send_text(event.chat_id, "用法：/删除 <序号>", source=source)
+            return {"handled": True, "command": "delete", "status": "invalid"}
+        seq = int(clean)
+        rec = self.repo.get_record(seq)
+        if not rec:
+            await self.bridge.send_text(event.chat_id, f"记录 #{seq} 不存在。", source=source)
+            return {"handled": True, "command": "delete", "status": "not_found"}
+        orphans = self.repo.delete_records_cascade([seq])
+        for fp in orphans:
+            self.media_store.delete_file_safely(fp)
+        await self.bridge.send_text(event.chat_id, f"已删除记录 #{seq} 并级联清理关联索引。", source=source)
+        return {"handled": True, "command": "delete", "seq": seq}
+
+    async def _send_collection_item_output(
+        self,
+        chat_id: str,
+        item: CollectionItemModel,
+        *,
+        source: str = "bridge",
+    ) -> None:
+        if item.seq > 0:
+            rec = self.repo.get_record(item.seq)
+            if rec:
+                await self._send_record_output(chat_id, rec, source=source)
+                return
+        if item.kind == "image" and item.file_path:
+            img_path = self.media_store.ensure_sendable_image(item.file_path)
+            if img_path and img_path.exists():
+                await self.bridge.send_image(chat_id, str(img_path), source=source, meta={"coll_id": item.coll_id})
+                return
+        pseudo = RecordModel(
+            seq=0,
+            content=item.content,
+            sender=item.sender,
+            sender_name=item.sender_name or "合集语录",
+            sent_at=item.sent_at,
+            created_at=item.created_at,
+            kind=item.kind,
+            file_path=item.file_path,
+        )
+        card = await self.card_renderer.render_quote_card(pseudo)
+        await self.bridge.send_image(chat_id, str(card), source=source, meta={"coll_id": item.coll_id})
+
+    async def _cmd_random_quote_pool(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
+        """HARD ISOLATION: /随机 draws strictly from records + person collections."""
+        picked = self.collection_service.random_quote_pool()
+        if not picked:
+            await self.bridge.send_text(event.chat_id, "语录池暂无内容。", source=source)
+            return {"handled": True, "command": "random_quote", "status": "empty"}
+        kind, obj = picked
+        if kind == "record" and isinstance(obj, RecordModel):
+            await self._send_record_output(event.chat_id, obj, source=source)
+            return {"handled": True, "command": "random_quote", "seq": obj.seq}
+        assert isinstance(obj, CollectionItemModel)
+        await self._send_collection_item_output(event.chat_id, obj, source=source)
+        return {"handled": True, "command": "random_quote", "item_id": obj.id}
+
+    async def _cmd_random_collection(self, event: BridgeEvent, target: str, *, source: str) -> dict[str, Any]:
+        if not self.governance.is_group_allowed_for_collections(event.chat_id):
+            await self.bridge.send_text(event.chat_id, "当前群未开启合集功能。", source=source)
+            return {"handled": True, "command": "random_collection", "status": "forbidden"}
+        found = self.collection_service.random_from_collection(target)
+        if not found:
+            await self.bridge.send_text(event.chat_id, f"未找到合集「{target}」。", source=source)
+            return {"handled": True, "command": "random_collection", "status": "not_found"}
+        coll, item = found
+        if not item:
+            await self.bridge.send_text(event.chat_id, f"合集「{coll.display or coll.name}」暂无条目。", source=source)
+            return {"handled": True, "command": "random_collection", "status": "empty"}
+        await self._send_collection_item_output(event.chat_id, item, source=source)
+        return {"handled": True, "command": "random_collection", "coll_id": coll.id, "item_id": item.id}
+
+    async def _cmd_random_custom_pool(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
+        """HARD ISOLATION: /随机图片 & custom_pool_aliases draw strictly from custom collections."""
+        if not self.governance.is_group_allowed_for_collections(event.chat_id):
+            await self.bridge.send_text(event.chat_id, "当前群未开启合集功能。", source=source)
+            return {"handled": True, "command": "random_custom", "status": "forbidden"}
+        item = self.collection_service.random_custom_pool()
+        if not item:
+            await self.bridge.send_text(event.chat_id, "自定义合集池暂无图片。", source=source)
+            return {"handled": True, "command": "random_custom", "status": "empty"}
+        await self._send_collection_item_output(event.chat_id, item, source=source)
+        return {"handled": True, "command": "random_custom", "coll_id": item.coll_id, "item_id": item.id}
+
+    async def _cmd_add_collection(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
+        if not self.governance.is_group_allowed_for_collections(event.chat_id):
+            await self.bridge.send_text(event.chat_id, "当前群未开启合集功能。", source=source)
+            return {"handled": True, "command": "add_collection", "status": "forbidden"}
+        if event.reply_to is None:
+            await self.bridge.send_text(event.chat_id, "请引用一条消息后发送：/添加合集 <名称或账号>", source=source)
+            return {"handled": True, "command": "add_collection", "status": "no_reply"}
+        target = rest.strip()
+        if not target:
+            await self.bridge.send_text(event.chat_id, "用法：引用消息 + /添加合集 <名称或账号>", source=source)
+            return {"handled": True, "command": "add_collection", "status": "invalid"}
+
+        quoted = self._resolve_quoted_payload(event)
+        kind = "image" if (quoted["image_path"] or quoted["image_url"]) else "text"
+        if kind == "text" and not quoted["text"]:
+            await self.bridge.send_text(event.chat_id, "被引用消息无可收集内容。", source=source)
+            return {"handled": True, "command": "add_collection", "status": "empty"}
+        try:
+            res = await self.collection_service.add_quoted_message_to_collection(
+                target=target,
+                kind=kind,
+                file_path=quoted["image_path"],
+                url=quoted["image_url"],
+                added_by=event.sender.user_id,
+            )
+        except Exception as exc:
+            await self.bridge.send_text(event.chat_id, f"添加合集失败：{exc}", source=source)
+            return {"handled": True, "command": "add_collection", "error": str(exc)}
+
+        tag = "人物合集" if res.collection.kind == "person" else "自定义合集"
+        prefix = "已新建并加入" if res.created_new_collection else "已加入"
+        await self.bridge.send_text(
+            event.chat_id,
+            f"{prefix}{tag}「{res.collection.display or res.collection.name}」（当前共 {res.collection.item_count} 项）。",
+            source=source,
+        )
+        return {"handled": True, "command": "add_collection", "coll_id": res.collection.id}
+
+    async def _cmd_leaderboard(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
+        default_limit = self.config_mgr.config.commands.leaderboard_default_limit
+        limit = default_limit
+        if rest.strip().isdigit():
+            limit = max(1, min(30, int(rest.strip())))
+
+        raw = self.repo.get_leaderboard_data(limit=limit)
+
+        # Merge counts by equivalence group via identity_service
+        def _merge(rows: list[dict[str, Any]], acct_key: str) -> list[tuple[str, str, int]]:
+            agg: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                acct = str(r[acct_key] or "")
+                canonical = self.identity.resolve_canonical(acct) or acct
+                entry = agg.setdefault(
+                    canonical,
+                    {"name": self.identity.get_display_name(canonical, fallback=r["name"] or canonical), "cnt": 0},
+                )
+                entry["cnt"] += int(r["cnt"])
+            ranked = sorted(agg.items(), key=lambda kv: kv[1]["cnt"], reverse=True)[:limit]
+            return [(k, v["name"], v["cnt"]) for k, v in ranked]
+
+        top_recorded = _merge(raw["recorded"], "sender")
+        top_recorders = _merge(raw["recorders"], "recorder")
+
+        lines = [f"【语录排行榜 Top {limit}】", "▸ 被记录最多："]
+        if top_recorded:
+            for i, (acct, name, cnt) in enumerate(top_recorded, 1):
+                lines.append(f"  {i}. {name} ({acct}) — {cnt} 条")
+        else:
+            lines.append("  暂无数据")
+
+        lines.append("▸ 记录别人最多：")
+        if top_recorders:
+            for i, (acct, name, cnt) in enumerate(top_recorders, 1):
+                lines.append(f"  {i}. {name} ({acct}) — {cnt} 条")
+        else:
+            lines.append("  暂无数据")
+
+        if self.config_mgr.config.commands.leaderboard_show_hits and raw["top_hits"]:
+            lines.append("▸ 热门含典量：")
+            for r in raw["top_hits"][: min(5, limit)]:
+                snippet = (r["content"][:16] + "…") if len(r["content"] or "") > 16 else (r["content"] or "[图片]")
+                lines.append(f"  #{r['seq']} {r['sender_name'] or r['sender']} · {snippet}（x{r['hit_count']}）")
+
+        await self.bridge.send_text(event.chat_id, "\n".join(lines), source=source)
+        return {"handled": True, "command": "leaderboard"}
+
+    async def _cmd_help(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
+        card_path = await self.card_renderer.render_help_card()
+        await self.bridge.send_image(event.chat_id, str(card_path), source=source, meta={"help": True})
+        return {"handled": True, "command": "help"}
+
+    async def _cmd_quota(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
+        st = self.governance.get_meme_quota(event.sender.user_id)
+        name = event.sender.nickname or self.identity.get_display_name(event.sender.user_id)
+        msg = f"@{name} 当前表情剩余额度：{st.remaining}/{st.limit}（下次恢复：{st.reset_at_str}）。"
+        await self.bridge.send_text(event.chat_id, msg, source=source)
+        return {"handled": True, "command": "quota", "remaining": st.remaining}
+
+    async def _cmd_meme_list(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
+        templates = self.meme_service.list_templates(only_enabled=True)
+        if not templates:
+            await self.bridge.send_text(event.chat_id, "当前暂无可用表情模板。", source=source)
+            return {"handled": True, "command": "meme_list", "count": 0}
+        names = [t.keywords[0] if t.keywords else t.key for t in templates]
+        text = f"可用表情模板（共 {len(names)} 个）：\n" + "、".join(names[:80])
+        if len(names) > 80:
+            text += f" 等（完整列表可在 Web 后台查看）"
+        await self.bridge.send_text(event.chat_id, text, source=source)
+        return {"handled": True, "command": "meme_list", "count": len(names)}
+
+    async def _execute_meme(
+        self,
+        event: BridgeEvent,
+        tpl_key: str,
+        raw_args: str,
+        *,
+        source: str,
+    ) -> dict[str, Any]:
+        quota = self.governance.get_meme_quota(event.sender.user_id)
+        if not quota.allowed:
+            await self.governance.send_quota_warning_with_auto_recall(
+                event.chat_id,
+                event.sender.user_id,
+                quota,
+                source=source,
+            )
+            return {"handled": True, "command": "meme", "status": "quota_exceeded"}
+
+        tpl = self.meme_service.get_template(tpl_key)
+        if not tpl or not tpl.enabled:
+            return {"handled": False, "reason": "meme_unavailable"}
+
+        at_ids = [seg.user_id for seg in event.at_segments() if seg.user_id]
+        parsed = self.meme_service.parse_arguments(tpl, raw_args, at_user_ids=at_ids)
+
+        # Optional image attached in current message or reply_to
+        extra_images: list[bytes] = []
+        for seg in event.image_segments():
+            resolved = self.media_store.resolve_path(seg.file_path) if seg.file_path else None
+            if resolved and resolved.exists():
+                extra_images.append(resolved.read_bytes())
+
+        try:
+            out_path = await self.meme_service.render_meme(
+                tpl.key,
+                accounts=parsed.accounts,
+                extra_images=extra_images,
+                texts=parsed.texts,
+                options=parsed.options,
+                fallback_sender=event.sender.user_id,
+            )
+        except Exception as exc:
+            await self.bridge.send_text(event.chat_id, f"生成表情失败：{exc}", source=source)
+            return {"handled": True, "command": "meme", "error": str(exc)}
+
+        self.governance.consume_meme_quota(event.sender.user_id)
+        await self.bridge.send_image(event.chat_id, str(out_path), source=source, meta={"meme": tpl.key})
+        return {"handled": True, "command": "meme", "meme_key": tpl.key}
+
+    async def _cmd_random_meme(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
+        tpl = self.meme_service.pick_random_template()
+        if not tpl:
+            await self.bridge.send_text(event.chat_id, "暂无可用表情模板。", source=source)
+            return {"handled": True, "command": "random_meme", "status": "empty"}
+        return await self._execute_meme(event, tpl.key, rest, source=source)
+
+    async def _cmd_explicit_meme(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
+        parts = rest.split(maxsplit=1)
+        if not parts:
+            await self.bridge.send_text(event.chat_id, "用法：/表情 <词> [账号...] [文字]", source=source)
+            return {"handled": True, "command": "meme", "status": "invalid"}
+        word = parts[0]
+        args = parts[1] if len(parts) > 1 else ""
+        tpl = self.meme_service.match_template(word)
+        if not tpl:
+            await self.bridge.send_text(event.chat_id, f"未匹配到表情模板「{word}」。", source=source)
+            return {"handled": True, "command": "meme", "status": "not_found"}
+        return await self._execute_meme(event, tpl.key, args, source=source)
+
+    async def _cmd_direct_meme(self, event: BridgeEvent, word: str, rest: str, *, source: str) -> dict[str, Any]:
+        """Direct /<meme_word> invocation: strictly silent when unmatched to avoid chat noise."""
+        tpl = self.meme_service.match_template(word)
+        if not tpl:
+            return {"handled": False, "reason": "unmatched_direct_meme_silent"}
+        return await self._execute_meme(event, tpl.key, rest, source=source)

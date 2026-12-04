@@ -1,0 +1,642 @@
+"""Media store: path anchor relocation, pure-Python 3-hash dedup, atomic HD replacement, and thumbnails."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import math
+import os
+import shutil
+import time
+import uuid
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+from typing import Literal
+
+import httpx
+from PIL import Image, ImageOps
+
+from bot_core.config import ConfigManager
+from bot_core.models import ImageHashModel, RecordModel
+from bot_core.storage.database import Database, now_created_at
+from bot_core.storage.repositories import Repository
+
+logger = logging.getLogger(__name__)
+
+ANCHOR_DIRS = ("images", "coll_uploads", "avatars", "meme_avatars")
+
+# Precompute 32x32 Type-II DCT cosine table once for fast pure-Python pHash (<1ms, zero numpy/scipy)
+_DCT_N = 32
+_DCT_COS: list[list[float]] = [
+    [math.cos(math.pi * (2 * x + 1) * u / (2 * _DCT_N)) for x in range(_DCT_N)]
+    for u in range(_DCT_N)
+]
+
+
+def compute_dhash(img: Image.Image, hash_size: int = 8) -> str:
+    """Compute 64-bit difference hash (16-char lowercase hex) matching standard imagehash.dhash."""
+    gray = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
+    pixels = list(gray.getdata())
+    bits = 0
+    for row in range(hash_size):
+        row_start = row * (hash_size + 1)
+        for col in range(hash_size):
+            bits = (bits << 1) | (1 if pixels[row_start + col + 1] > pixels[row_start + col] else 0)
+    return f"{bits:0{hash_size * hash_size // 4}x}"
+
+
+def compute_phash(img: Image.Image, hash_size: int = 8) -> str:
+    """Compute 64-bit perceptual DCT hash (16-char lowercase hex) without numpy/scipy."""
+    gray = img.convert("L").resize((_DCT_N, _DCT_N), Image.Resampling.LANCZOS)
+    flat = list(gray.getdata())
+    matrix = [flat[r * _DCT_N : (r + 1) * _DCT_N] for r in range(_DCT_N)]
+
+    # Separable 2D DCT-II: first along rows (only need first hash_size frequencies for cols too)
+    tmp = [[0.0] * hash_size for _ in range(_DCT_N)]
+    for r in range(_DCT_N):
+        row = matrix[r]
+        for u in range(hash_size):
+            cos_u = _DCT_COS[u]
+            tmp[r][u] = sum(row[x] * cos_u[x] for x in range(_DCT_N))
+
+    lowfreq: list[float] = []
+    for v in range(hash_size):
+        cos_v = _DCT_COS[v]
+        for u in range(hash_size):
+            lowfreq.append(sum(tmp[y][u] * cos_v[y] for y in range(_DCT_N)))
+
+    sorted_vals = sorted(lowfreq)
+    mid = len(sorted_vals) // 2
+    median = (sorted_vals[mid - 1] + sorted_vals[mid]) / 2.0
+
+    bits = 0
+    for val in lowfreq:
+        bits = (bits << 1) | (1 if val > median else 0)
+    return f"{bits:0{hash_size * hash_size // 4}x}"
+
+
+def hamming_distance(hex_a: str, hex_b: str) -> int:
+    if not hex_a or not hex_b:
+        return 64
+    try:
+        return (int(hex_a, 16) ^ int(hex_b, 16)).bit_count()
+    except ValueError:
+        return 64
+
+
+def detect_extension_from_format(fmt: str | None, fallback: str = ".png") -> str:
+    mapping = {
+        "JPEG": ".jpg",
+        "JPG": ".jpg",
+        "PNG": ".png",
+        "GIF": ".gif",
+        "WEBP": ".webp",
+        "BMP": ".bmp",
+    }
+    if fmt and fmt.upper() in mapping:
+        return mapping[fmt.upper()]
+    return fallback if fallback.startswith(".") else f".{fallback}"
+
+
+@dataclass
+class ImageInspection:
+    sha256: str
+    phash: str
+    dhash: str
+    width: int
+    height: int
+    file_size: int
+    is_animated: int
+    ext: str
+
+
+@dataclass
+class IngestResult:
+    status: Literal["created", "duplicate_exact", "hd_replaced", "similar_warning"]
+    seq: int
+    file_path: str = ""
+    hit_count: int = 1
+    similar_seq: int = 0
+    phash_dist: int = 64
+    dhash_dist: int = 64
+    record: RecordModel | None = None
+
+
+class MediaStore:
+    """Centralized media storage, path relocator, 3-hash atomic dedup, and thumbnail cache."""
+
+    def __init__(self, config_mgr: ConfigManager, db: Database, repo: Repository) -> None:
+        self.config_mgr = config_mgr
+        self.db = db
+        self.repo = repo
+
+    @property
+    def data_dir(self) -> Path:
+        return self.config_mgr.data_dir
+
+    @property
+    def images_dir(self) -> Path:
+        p = self.data_dir / "images"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def coll_uploads_dir(self) -> Path:
+        p = self.data_dir / "coll_uploads"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def temp_dir(self) -> Path:
+        p = self.data_dir / "temp"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def thumb_dir(self) -> Path:
+        p = self.data_dir / "thumbnails"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    # ------------------------------------------------------------------
+    # Path Anchor Relocator (Spec Section 4.3)
+    # ------------------------------------------------------------------
+
+    def resolve_path(self, stored_path: str) -> Path | None:
+        """Resolve stored path: direct existing path -> data_dir relative -> anchor segment relocation."""
+        raw = (stored_path or "").strip()
+        if not raw:
+            return None
+
+        # 1. Direct existence check (as stored)
+        direct = Path(raw)
+        if direct.is_absolute() and direct.exists():
+            return direct
+
+        # Normalize both Windows '\' and POSIX '/' separators
+        normalized = raw.replace("\\", "/")
+        parts = [p for p in normalized.split("/") if p and p != "."]
+        if not parts:
+            return None
+
+        # 2. Relative to current data_dir
+        if not direct.is_absolute() and not (len(parts[0]) == 2 and parts[0].endswith(":")):
+            rel_candidate = self.data_dir.joinpath(*parts)
+            if rel_candidate.exists():
+                return rel_candidate
+
+        # 3. Anchor-based relocation (images/, coll_uploads/, avatars/, meme_avatars/)
+        lower_parts = [p.lower() for p in parts]
+        for anchor in ANCHOR_DIRS:
+            # Find last matching anchor segment in path
+            indices = [i for i, seg in enumerate(lower_parts) if seg == anchor]
+            if indices:
+                idx = indices[-1]
+                tail = parts[idx:]
+                candidate = self.data_dir.joinpath(*tail)
+                if candidate.exists():
+                    return candidate
+
+        return None
+
+    def to_portable_rel_path(self, path: Path) -> str:
+        """Convert path inside data_dir to portable POSIX relative path (e.g. images/abc.png)."""
+        resolved = path.resolve()
+        try:
+            return resolved.relative_to(self.data_dir.resolve()).as_posix()
+        except ValueError:
+            return str(resolved)
+
+    # ------------------------------------------------------------------
+    # Image inspection & 3-hash computation
+    # ------------------------------------------------------------------
+
+    def inspect_file(self, path: Path) -> ImageInspection:
+        raw_bytes = path.read_bytes()
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        file_size = len(raw_bytes)
+        with Image.open(BytesIO(raw_bytes)) as img:
+            img.load()
+            fmt = img.format
+            is_animated = 1 if (getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1) else 0
+            frame0 = ImageOps.exif_transpose(img.copy())
+            width, height = frame0.size
+            phash = compute_phash(frame0)
+            dhash = compute_dhash(frame0)
+        ext = path.suffix.lower() if path.suffix else detect_extension_from_format(fmt)
+        if not ext or ext == ".tmp":
+            ext = detect_extension_from_format(fmt)
+        return ImageInspection(
+            sha256=sha256,
+            phash=phash,
+            dhash=dhash,
+            width=width,
+            height=height,
+            file_size=file_size,
+            is_animated=is_animated,
+            ext=ext,
+        )
+
+    async def stage_source_to_temp(
+        self,
+        *,
+        file_path: str = "",
+        url: str = "",
+        raw_bytes: bytes | None = None,
+        filename_hint: str = "",
+    ) -> Path:
+        """Stage any incoming image into data/temp/ and verify it opens cleanly with Pillow."""
+        suffix = Path(filename_hint or file_path).suffix.lower() if (filename_hint or file_path) else ""
+        tmp_path = self.temp_dir / f"stage_{uuid.uuid4().hex}{suffix or '.tmp'}"
+
+        if raw_bytes is not None:
+            tmp_path.write_bytes(raw_bytes)
+        elif file_path:
+            resolved = self.resolve_path(file_path) or Path(file_path)
+            if not resolved.exists():
+                if url:
+                    await self._download_to_path(url, tmp_path)
+                else:
+                    raise FileNotFoundError(f"Source image not found: {file_path}")
+            else:
+                shutil.copy2(resolved, tmp_path)
+        elif url:
+            await self._download_to_path(url, tmp_path)
+        else:
+            raise ValueError("No image bytes, file_path, or url provided")
+
+        # Validate with Pillow and normalize extension if missing
+        try:
+            with Image.open(tmp_path) as img:
+                img.load()
+                fmt = img.format
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise ValueError(f"Invalid image payload: {exc}") from exc
+
+        if tmp_path.suffix.lower() == ".tmp":
+            real_ext = detect_extension_from_format(fmt)
+            renamed = tmp_path.with_suffix(real_ext)
+            tmp_path.replace(renamed)
+            tmp_path = renamed
+        return tmp_path
+
+    async def _download_to_path(self, url: str, dest: Path) -> None:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            dest.write_bytes(resp.content)
+
+    # ------------------------------------------------------------------
+    # Atomic 3-hash deduplication & HD replacement (Spec Section 2.2)
+    # ------------------------------------------------------------------
+
+    def _is_better_quality(self, new_info: ImageInspection, old_info: ImageHashModel) -> bool:
+        cfg = self.config_mgr.config.media
+        new_area = new_info.width * new_info.height
+        old_area = max(1, old_info.width * old_info.height)
+        if new_info.is_animated and not old_info.is_animated:
+            return True
+        if new_area >= old_area * cfg.hd_area_ratio:
+            return True
+        if new_area >= old_area and new_info.file_size >= max(1, old_info.file_size) * cfg.hd_size_ratio:
+            return True
+        return False
+
+    async def ingest_record_image(
+        self,
+        *,
+        file_path: str = "",
+        url: str = "",
+        raw_bytes: bytes | None = None,
+        filename_hint: str = "",
+        msg_id: str = "",
+        sender: str = "",
+        sender_name: str = "",
+        group_id: str = "",
+        sent_at: int = 0,
+        recorder: str = "",
+        recorder_name: str = "",
+        no_card: int = 0,
+        content: str = "",
+    ) -> IngestResult:
+        """Stage to temp/, run 3-hash dedup / atomic HD replacement, and persist record."""
+        tmp_path = await self.stage_source_to_temp(
+            file_path=file_path,
+            url=url,
+            raw_bytes=raw_bytes,
+            filename_hint=filename_hint,
+        )
+        try:
+            info = self.inspect_file(tmp_path)
+            cfg = self.config_mgr.config.media
+
+            # 1. Exact SHA-256 duplicate
+            exact = self.repo.get_image_hash_by_sha256(info.sha256)
+            if exact is not None:
+                tmp_path.unlink(missing_ok=True)
+                new_hits = self.repo.increment_hit_count(exact.seq)
+                rec = self.repo.get_record(exact.seq)
+                return IngestResult(
+                    status="duplicate_exact",
+                    seq=exact.seq,
+                    file_path=exact.file_path,
+                    hit_count=new_hits,
+                    phash_dist=0,
+                    dhash_dist=0,
+                    record=rec,
+                )
+
+            # 2. Perceptual similarity scan (pHash / dHash)
+            best_match: tuple[int, int, ImageHashModel] | None = None
+            for existing in self.repo.list_all_image_hashes():
+                p_dist = hamming_distance(info.phash, existing.phash)
+                d_dist = hamming_distance(info.dhash, existing.dhash)
+                if p_dist <= cfg.phash_similar_threshold or d_dist <= cfg.dhash_similar_threshold:
+                    score = p_dist + d_dist
+                    if best_match is None or score < (best_match[0] + best_match[1]):
+                        best_match = (p_dist, d_dist, existing)
+
+            if best_match is not None:
+                p_dist, d_dist, existing = best_match
+                within_replace = (
+                    p_dist <= cfg.phash_replace_threshold or d_dist <= cfg.dhash_replace_threshold
+                )
+                if within_replace and self._is_better_quality(info, existing):
+                    return self._atomic_hd_replace(tmp_path, info, existing, p_dist, d_dist)
+
+                # Similar but NOT an HD upgrade
+                if cfg.similar_action == "warn_skip":
+                    tmp_path.unlink(missing_ok=True)
+                    rec = self.repo.get_record(existing.seq)
+                    return IngestResult(
+                        status="similar_warning",
+                        seq=existing.seq,
+                        file_path=existing.file_path,
+                        hit_count=rec.hit_count if rec else 1,
+                        similar_seq=existing.seq,
+                        phash_dist=p_dist,
+                        dhash_dist=d_dist,
+                        record=rec,
+                    )
+
+            # 3. Brand new image -> move atomically to data/images/ then insert in one transaction
+            final_name = f"img_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}{info.ext}"
+            final_path = self.images_dir / final_name
+            shutil.move(str(tmp_path), str(final_path))
+            rel_path = self.to_portable_rel_path(final_path)
+            assert not rel_path.startswith("temp/"), "Temp path must never enter formal DB"
+
+            try:
+                with self.db.transaction() as tx:
+                    rec = self.repo.create_record(
+                        content=content,
+                        msg_id=msg_id,
+                        sender=sender,
+                        sender_name=sender_name,
+                        group_id=group_id,
+                        sent_at=sent_at,
+                        kind="image",
+                        file_path=rel_path,
+                        recorder=recorder,
+                        recorder_name=recorder_name,
+                        no_card=no_card,
+                        conn=tx,
+                    )
+                    self.repo.upsert_image_hash(
+                        ImageHashModel(
+                            seq=rec.seq,
+                            sha256=info.sha256,
+                            phash=info.phash,
+                            dhash=info.dhash,
+                            width=info.width,
+                            height=info.height,
+                            file_size=info.file_size,
+                            is_animated=info.is_animated,
+                            file_path=rel_path,
+                            created_at=now_created_at(),
+                        ),
+                        conn=tx,
+                    )
+            except Exception:
+                final_path.unlink(missing_ok=True)
+                raise
+
+            similar_seq = best_match[2].seq if best_match else 0
+            return IngestResult(
+                status="created",
+                seq=rec.seq,
+                file_path=rel_path,
+                hit_count=rec.hit_count,
+                similar_seq=similar_seq,
+                phash_dist=best_match[0] if best_match else 64,
+                dhash_dist=best_match[1] if best_match else 64,
+                record=rec,
+            )
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    def _atomic_hd_replace(
+        self,
+        tmp_path: Path,
+        info: ImageInspection,
+        existing: ImageHashModel,
+        p_dist: int,
+        d_dist: int,
+    ) -> IngestResult:
+        """Move verified temp file to formal images/, then atomically update records + collection_items + image_hashes."""
+        final_name = f"img_hd_{existing.seq}_{uuid.uuid4().hex[:8]}{info.ext}"
+        final_path = self.images_dir / final_name
+        shutil.move(str(tmp_path), str(final_path))
+        rel_path = self.to_portable_rel_path(final_path)
+        assert not rel_path.startswith("temp/"), "Temp path must never enter formal DB"
+
+        old_record = self.repo.get_record(existing.seq)
+        old_stored_paths = {p for p in (existing.file_path, old_record.file_path if old_record else "") if p}
+
+        try:
+            with self.db.transaction() as tx:
+                tx.execute(
+                    "UPDATE records SET file_path = ?, hit_count = COALESCE(hit_count, 1) + 1 WHERE seq = ?;",
+                    (rel_path, existing.seq),
+                )
+                tx.execute(
+                    "UPDATE collection_items SET file_path = ? WHERE seq = ?;",
+                    (rel_path, existing.seq),
+                )
+                self.repo.upsert_image_hash(
+                    ImageHashModel(
+                        seq=existing.seq,
+                        sha256=info.sha256,
+                        phash=info.phash,
+                        dhash=info.dhash,
+                        width=info.width,
+                        height=info.height,
+                        file_size=info.file_size,
+                        is_animated=info.is_animated,
+                        file_path=rel_path,
+                        created_at=now_created_at(),
+                    ),
+                    conn=tx,
+                )
+                hit_row = tx.execute("SELECT hit_count FROM records WHERE seq = ?;", (existing.seq,)).fetchone()
+                new_hits = int(hit_row["hit_count"]) if hit_row else 1
+        except Exception:
+            final_path.unlink(missing_ok=True)
+            raise
+
+        # Post-commit cleanup of replaced old files (only if different and unreferenced)
+        for old_p in old_stored_paths:
+            if old_p != rel_path:
+                self.delete_file_safely(old_p)
+
+        updated_rec = self.repo.get_record(existing.seq)
+        return IngestResult(
+            status="hd_replaced",
+            seq=existing.seq,
+            file_path=rel_path,
+            hit_count=new_hits,
+            phash_dist=p_dist,
+            dhash_dist=d_dist,
+            record=updated_rec,
+        )
+
+    # ------------------------------------------------------------------
+    # Collection upload saving, backfill, thumbnails, cleanup
+    # ------------------------------------------------------------------
+
+    async def save_collection_image(
+        self,
+        coll_id: int,
+        *,
+        file_path: str = "",
+        url: str = "",
+        raw_bytes: bytes | None = None,
+        filename_hint: str = "",
+    ) -> str:
+        tmp_path = await self.stage_source_to_temp(
+            file_path=file_path,
+            url=url,
+            raw_bytes=raw_bytes,
+            filename_hint=filename_hint,
+        )
+        try:
+            info = self.inspect_file(tmp_path)
+            target_dir = self.coll_uploads_dir / str(coll_id)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            final_path = target_dir / f"coll_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}{info.ext}"
+            shutil.move(str(tmp_path), str(final_path))
+            return self.to_portable_rel_path(final_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    def backfill_missing_hashes(self) -> dict[str, int]:
+        """Backfill sha256/phash/dhash for legacy image records lacking image_hashes rows."""
+        pending = self.repo.list_unhashed_image_records()
+        done = 0
+        missing = 0
+        failed = 0
+        for rec in pending:
+            resolved = self.resolve_path(rec.file_path)
+            if not resolved or not resolved.exists():
+                missing += 1
+                continue
+            try:
+                info = self.inspect_file(resolved)
+                self.repo.upsert_image_hash(
+                    ImageHashModel(
+                        seq=rec.seq,
+                        sha256=info.sha256,
+                        phash=info.phash,
+                        dhash=info.dhash,
+                        width=info.width,
+                        height=info.height,
+                        file_size=info.file_size,
+                        is_animated=info.is_animated,
+                        file_path=rec.file_path,
+                        created_at=now_created_at(),
+                    )
+                )
+                done += 1
+            except Exception:
+                logger.exception("Failed to backfill hash for record #%s", rec.seq)
+                failed += 1
+        return {"total": len(pending), "backfilled": done, "missing_files": missing, "failed": failed}
+
+    def delete_file_safely(self, stored_path: str) -> bool:
+        resolved = self.resolve_path(stored_path)
+        if not resolved or not resolved.exists():
+            return False
+        # Only delete files residing inside data_dir
+        try:
+            resolved.resolve().relative_to(self.data_dir.resolve())
+        except ValueError:
+            return False
+        try:
+            resolved.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+
+    def get_thumbnail_path(self, stored_path: str) -> Path | None:
+        resolved = self.resolve_path(stored_path)
+        if not resolved or not resolved.exists():
+            return None
+        key = hashlib.sha1(f"{resolved}:{resolved.stat().st_mtime_ns}".encode()).hexdigest()
+        thumb_path = self.thumb_dir / f"{key}.webp"
+        if thumb_path.exists():
+            return thumb_path
+        max_side = self.config_mgr.config.media.thumbnail_max_size
+        try:
+            with Image.open(resolved) as img:
+                frame = ImageOps.exif_transpose(img.convert("RGBA"))
+                frame.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                frame.save(thumb_path, format="WEBP", quality=82)
+            return thumb_path
+        except Exception:
+            return resolved
+
+    def cleanup_expired_temp(self) -> int:
+        ttl_sec = max(1, self.config_mgr.config.media.temp_ttl_hours) * 3600
+        cutoff = time.time() - ttl_sec
+        removed = 0
+        if not self.temp_dir.exists():
+            return 0
+        for p in self.temp_dir.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def make_temp_output_path(self, prefix: str = "out", ext: str = ".png") -> Path:
+        if not ext.startswith("."):
+            ext = f".{ext}"
+        return (self.temp_dir / f"{prefix}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}{ext}").resolve()
+
+    def ensure_sendable_image(self, stored_path: str, *, original: bool = False) -> Path | None:
+        """Resolve local absolute path for Bridge send_image; optionally downscale large images unless original=True."""
+        resolved = self.resolve_path(stored_path)
+        if not resolved or not resolved.exists():
+            return None
+        if original:
+            return resolved.resolve()
+        try:
+            with Image.open(resolved) as img:
+                is_anim = getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1
+                if is_anim or max(img.size) <= 1600:
+                    return resolved.resolve()
+                resized = ImageOps.exif_transpose(img.copy())
+                resized.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                out = self.make_temp_output_path("scaled", ".png")
+                resized.save(out, format="PNG")
+                return out
+        except Exception:
+            return resolved.resolve()

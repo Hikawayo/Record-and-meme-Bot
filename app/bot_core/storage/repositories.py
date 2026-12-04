@@ -1,0 +1,781 @@
+"""Transactional data-access layer for all 5 legacy-compatible tables and group metadata."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from bot_core.models import (
+    CollectionItemModel,
+    CollectionModel,
+    ImageHashModel,
+    RecordModel,
+)
+from bot_core.storage.database import Database, now_created_at
+
+
+def _row_to_record(row: sqlite3.Row) -> RecordModel:
+    keys = row.keys()
+    return RecordModel(
+        seq=int(row["seq"]),
+        content=row["content"] or "",
+        msg_id=row["msg_id"] or "",
+        sender=row["sender"] or "",
+        sender_name=row["sender_name"] or "",
+        group_id=row["group_id"] or "",
+        sent_at=int(row["sent_at"] or 0),
+        created_at=row["created_at"] or "",
+        kind="image" if row["kind"] == "image" else "text",
+        file_path=row["file_path"] or "",
+        recorder=row["recorder"] or "",
+        recorder_name=row["recorder_name"] or "",
+        no_card=1 if int(row["no_card"] or 0) else 0,
+        hit_count=int(row["hit_count"] or 1) if "hit_count" in keys else 1,
+    )
+
+
+def _row_to_image_hash(row: sqlite3.Row) -> ImageHashModel:
+    return ImageHashModel(
+        id=int(row["id"]),
+        seq=int(row["seq"]),
+        sha256=row["sha256"] or "",
+        phash=row["phash"] or "",
+        dhash=row["dhash"] or "",
+        width=int(row["width"] or 0),
+        height=int(row["height"] or 0),
+        file_size=int(row["file_size"] or 0),
+        is_animated=1 if int(row["is_animated"] or 0) else 0,
+        file_path=row["file_path"] or "",
+        created_at=row["created_at"] or "",
+    )
+
+
+class Repository:
+    """Unified transactional repository over the legacy-compatible SQLite database."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    # ------------------------------------------------------------------
+    # Records
+    # ------------------------------------------------------------------
+
+    def create_record(
+        self,
+        *,
+        content: str = "",
+        msg_id: str = "",
+        sender: str = "",
+        sender_name: str = "",
+        group_id: str = "",
+        sent_at: int = 0,
+        kind: str = "text",
+        file_path: str = "",
+        recorder: str = "",
+        recorder_name: str = "",
+        no_card: int = 0,
+        created_at: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> RecordModel:
+        ts = created_at or now_created_at()
+        kind_val = "image" if kind == "image" else "text"
+        no_card_val = 1 if no_card else 0
+
+        def _insert(c: sqlite3.Connection) -> RecordModel:
+            cur = c.execute(
+                """
+                INSERT INTO records (
+                    content, msg_id, sender, sender_name, group_id,
+                    sent_at, created_at, kind, file_path,
+                    recorder, recorder_name, no_card, hit_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1);
+                """,
+                (
+                    content,
+                    msg_id,
+                    sender,
+                    sender_name,
+                    group_id,
+                    int(sent_at),
+                    ts,
+                    kind_val,
+                    file_path,
+                    recorder,
+                    recorder_name,
+                    no_card_val,
+                ),
+            )
+            seq = int(cur.lastrowid)
+            row = c.execute("SELECT * FROM records WHERE seq = ?;", (seq,)).fetchone()
+            return _row_to_record(row)
+
+        if conn is not None:
+            return _insert(conn)
+        with self.db.transaction() as tx:
+            return _insert(tx)
+
+    def get_record(self, seq: int) -> RecordModel | None:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM records WHERE seq = ?;", (seq,)).fetchone()
+            return _row_to_record(row) if row else None
+
+    def find_record_by_msg_id(self, msg_id: str) -> RecordModel | None:
+        if not msg_id:
+            return None
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM records WHERE msg_id = ? LIMIT 1;", (msg_id,)).fetchone()
+            return _row_to_record(row) if row else None
+
+    def increment_hit_count(self, seq: int, conn: sqlite3.Connection | None = None) -> int:
+        def _upd(c: sqlite3.Connection) -> int:
+            c.execute("UPDATE records SET hit_count = COALESCE(hit_count, 1) + 1 WHERE seq = ?;", (seq,))
+            row = c.execute("SELECT hit_count FROM records WHERE seq = ?;", (seq,)).fetchone()
+            return int(row["hit_count"]) if row else 1
+
+        if conn is not None:
+            return _upd(conn)
+        with self.db.transaction() as tx:
+            return _upd(tx)
+
+    def set_no_card(self, seq: int, no_card: int) -> RecordModel | None:
+        val = 1 if no_card else 0
+        with self.db.transaction() as tx:
+            tx.execute("UPDATE records SET no_card = ? WHERE seq = ?;", (val, seq))
+            row = tx.execute("SELECT * FROM records WHERE seq = ?;", (seq,)).fetchone()
+            return _row_to_record(row) if row else None
+
+    def list_records(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 24,
+        group_id: str = "",
+        keyword: str = "",
+        kind: str = "",
+        sender_accounts: list[str] | None = None,
+    ) -> tuple[list[RecordModel], int]:
+        where: list[str] = []
+        params: list[Any] = []
+        if group_id:
+            where.append("group_id = ?")
+            params.append(group_id)
+        if kind in ("text", "image"):
+            where.append("kind = ?")
+            params.append(kind)
+        if keyword:
+            like = f"%{keyword}%"
+            # Keyword matches sender_name, sender, or text content (NOT image content!)
+            if sender_accounts:
+                placeholders = ",".join("?" for _ in sender_accounts)
+                where.append(
+                    f"(sender_name LIKE ? OR LOWER(sender) IN ({placeholders}) OR (kind = 'text' AND content LIKE ?))"
+                )
+                params.append(like)
+                params.extend(acc.lower() for acc in sender_accounts)
+                params.append(like)
+            else:
+                where.append("(sender_name LIKE ? OR sender LIKE ? OR (kind = 'text' AND content LIKE ?))")
+                params.extend([like, like, like])
+        elif sender_accounts:
+            placeholders = ",".join("?" for _ in sender_accounts)
+            where.append(f"LOWER(sender) IN ({placeholders})")
+            params.extend(acc.lower() for acc in sender_accounts)
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        offset = max(0, (page - 1) * page_size)
+
+        with self.db.read() as conn:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM records {where_sql};", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT * FROM records {where_sql} ORDER BY seq DESC LIMIT ? OFFSET ?;",
+                [*params, page_size, offset],
+            ).fetchall()
+            return [_row_to_record(r) for r in rows], total
+
+    def search_records_for_query(
+        self,
+        keyword: str,
+        *,
+        sender_accounts: list[str] | None = None,
+        limit: int = 20,
+    ) -> list[RecordModel]:
+        """Search records per V1 spec: match sender name/account; text content ONLY for kind='text'."""
+        like = f"%{keyword}%"
+        params: list[Any] = [like]
+        conds = ["sender_name LIKE ?"]
+        if sender_accounts:
+            placeholders = ",".join("?" for _ in sender_accounts)
+            conds.append(f"LOWER(sender) IN ({placeholders})")
+            params.extend(a.lower() for a in sender_accounts)
+        else:
+            conds.append("LOWER(sender) LIKE ?")
+            params.append(like.lower())
+        conds.append("(kind = 'text' AND content LIKE ?)")
+        params.append(like)
+
+        sql = f"SELECT * FROM records WHERE {' OR '.join(conds)} ORDER BY seq DESC LIMIT ?;"
+        params.append(limit)
+        with self.db.read() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [_row_to_record(r) for r in rows]
+
+    def delete_records_cascade(self, seqs: list[int]) -> list[str]:
+        """Atomically delete records and cascade-remove collection_items & image_hashes.
+
+        Returns list of file paths that are no longer referenced anywhere in DB.
+        """
+        unique_seqs = sorted({int(s) for s in seqs if int(s) > 0})
+        if not unique_seqs:
+            return []
+
+        placeholders = ",".join("?" for _ in unique_seqs)
+        with self.db.transaction() as tx:
+            rows = tx.execute(
+                f"SELECT seq, file_path FROM records WHERE seq IN ({placeholders});",
+                unique_seqs,
+            ).fetchall()
+            candidate_paths = {r["file_path"] for r in rows if r["file_path"]}
+
+            hash_rows = tx.execute(
+                f"SELECT file_path FROM image_hashes WHERE seq IN ({placeholders});",
+                unique_seqs,
+            ).fetchall()
+            candidate_paths.update(r["file_path"] for r in hash_rows if r["file_path"])
+
+            tx.execute(f"DELETE FROM collection_items WHERE seq IN ({placeholders});", unique_seqs)
+            tx.execute(f"DELETE FROM image_hashes WHERE seq IN ({placeholders});", unique_seqs)
+            tx.execute(f"DELETE FROM records WHERE seq IN ({placeholders});", unique_seqs)
+
+            orphans: list[str] = []
+            for fp in candidate_paths:
+                ref_rec = tx.execute("SELECT 1 FROM records WHERE file_path = ? LIMIT 1;", (fp,)).fetchone()
+                ref_ci = tx.execute("SELECT 1 FROM collection_items WHERE file_path = ? LIMIT 1;", (fp,)).fetchone()
+                if not ref_rec and not ref_ci:
+                    orphans.append(fp)
+            return orphans
+
+    def get_random_text_quote_for_accounts(self, accounts: list[str]) -> RecordModel | None:
+        """V1 micro-enhancement: pick random historical pure-text quote for equivalence group."""
+        if not accounts:
+            return None
+        placeholders = ",".join("?" for _ in accounts)
+        with self.db.read() as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM records
+                WHERE kind = 'text' AND TRIM(content) != '' AND LOWER(sender) IN ({placeholders})
+                ORDER BY RANDOM() LIMIT 1;
+                """,
+                [a.lower() for a in accounts],
+            ).fetchone()
+            return _row_to_record(row) if row else None
+
+    def get_all_distinct_accounts(self) -> list[tuple[str, str]]:
+        """Return (account, latest_name) pairs from records and collections for identity index."""
+        result: list[tuple[str, str]] = []
+        with self.db.read() as conn:
+            for row in conn.execute(
+                "SELECT sender, sender_name FROM records WHERE sender != '' ORDER BY seq DESC;"
+            ).fetchall():
+                result.append((row["sender"], row["sender_name"] or ""))
+            for row in conn.execute(
+                "SELECT recorder, recorder_name FROM records WHERE recorder != '' ORDER BY seq DESC;"
+            ).fetchall():
+                result.append((row["recorder"], row["recorder_name"] or ""))
+            for row in conn.execute(
+                "SELECT account, display FROM collections WHERE account != '';"
+            ).fetchall():
+                result.append((row["account"], row["display"] or ""))
+        return result
+
+    def get_leaderboard_data(self, limit: int = 10) -> dict[str, list[dict[str, Any]]]:
+        with self.db.read() as conn:
+            recorded_rows = conn.execute(
+                """
+                SELECT sender, MAX(sender_name) AS name, COUNT(*) AS cnt
+                FROM records
+                WHERE sender != ''
+                GROUP BY LOWER(sender)
+                ORDER BY cnt DESC;
+                """
+            ).fetchall()
+            recorder_rows = conn.execute(
+                """
+                SELECT recorder, MAX(recorder_name) AS name, COUNT(*) AS cnt
+                FROM records
+                WHERE recorder != ''
+                GROUP BY LOWER(recorder)
+                ORDER BY cnt DESC;
+                """
+            ).fetchall()
+            hit_rows = conn.execute(
+                """
+                SELECT seq, sender, sender_name, kind, content, COALESCE(hit_count, 1) AS hit_count
+                FROM records
+                WHERE COALESCE(hit_count, 1) > 1
+                ORDER BY hit_count DESC, seq DESC
+                LIMIT ?;
+                """,
+                (limit,),
+            ).fetchall()
+            return {
+                "recorded": [dict(r) for r in recorded_rows],
+                "recorders": [dict(r) for r in recorder_rows],
+                "top_hits": [dict(r) for r in hit_rows],
+            }
+
+    def get_stats(self) -> dict[str, Any]:
+        with self.db.read() as conn:
+            total = int(conn.execute("SELECT COUNT(*) FROM records;").fetchone()[0])
+            text_cnt = int(conn.execute("SELECT COUNT(*) FROM records WHERE kind = 'text';").fetchone()[0])
+            img_cnt = int(conn.execute("SELECT COUNT(*) FROM records WHERE kind = 'image';").fetchone()[0])
+            total_hits = int(conn.execute("SELECT COALESCE(SUM(COALESCE(hit_count, 1)), 0) FROM records;").fetchone()[0])
+            person_colls = int(conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'person';").fetchone()[0])
+            custom_colls = int(conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'custom';").fetchone()[0])
+            groups = conn.execute(
+                """
+                SELECT r.group_id, COUNT(*) AS cnt, COALESCE(g.remark, '') AS remark
+                FROM records r
+                LEFT JOIN group_meta g ON g.group_id = r.group_id
+                GROUP BY r.group_id
+                ORDER BY cnt DESC;
+                """
+            ).fetchall()
+            return {
+                "total_records": total,
+                "text_records": text_cnt,
+                "image_records": img_cnt,
+                "total_hits": total_hits,
+                "person_collections": person_colls,
+                "custom_collections": custom_colls,
+                "groups": [dict(g) for g in groups],
+            }
+
+    # ------------------------------------------------------------------
+    # Group remarks (auxiliary metadata)
+    # ------------------------------------------------------------------
+
+    def list_group_remarks(self) -> dict[str, str]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT group_id, remark FROM group_meta;").fetchall()
+            return {r["group_id"]: r["remark"] or "" for r in rows}
+
+    def upsert_group_remark(self, group_id: str, remark: str) -> None:
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                INSERT INTO group_meta (group_id, remark, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET remark = excluded.remark, updated_at = excluded.updated_at;
+                """,
+                (group_id, remark, now_created_at()),
+            )
+
+    # ------------------------------------------------------------------
+    # Image hashes
+    # ------------------------------------------------------------------
+
+    def get_image_hash_by_sha256(self, sha256: str) -> ImageHashModel | None:
+        if not sha256:
+            return None
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM image_hashes WHERE sha256 = ? ORDER BY seq ASC LIMIT 1;",
+                (sha256,),
+            ).fetchone()
+            return _row_to_image_hash(row) if row else None
+
+    def get_image_hash_by_seq(self, seq: int) -> ImageHashModel | None:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM image_hashes WHERE seq = ? LIMIT 1;", (seq,)).fetchone()
+            return _row_to_image_hash(row) if row else None
+
+    def list_all_image_hashes(self) -> list[ImageHashModel]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT * FROM image_hashes ORDER BY seq ASC;").fetchall()
+            return [_row_to_image_hash(r) for r in rows]
+
+    def upsert_image_hash(self, item: ImageHashModel, conn: sqlite3.Connection | None = None) -> None:
+        ts = item.created_at or now_created_at()
+
+        def _write(c: sqlite3.Connection) -> None:
+            existing = c.execute("SELECT id FROM image_hashes WHERE seq = ? LIMIT 1;", (item.seq,)).fetchone()
+            if existing:
+                c.execute(
+                    """
+                    UPDATE image_hashes
+                    SET sha256 = ?, phash = ?, dhash = ?, width = ?, height = ?,
+                        file_size = ?, is_animated = ?, file_path = ?, created_at = ?
+                    WHERE id = ?;
+                    """,
+                    (
+                        item.sha256,
+                        item.phash,
+                        item.dhash,
+                        item.width,
+                        item.height,
+                        item.file_size,
+                        1 if item.is_animated else 0,
+                        item.file_path,
+                        ts,
+                        int(existing["id"]),
+                    ),
+                )
+            else:
+                c.execute(
+                    """
+                    INSERT INTO image_hashes (
+                        seq, sha256, phash, dhash, width, height,
+                        file_size, is_animated, file_path, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        item.seq,
+                        item.sha256,
+                        item.phash,
+                        item.dhash,
+                        item.width,
+                        item.height,
+                        item.file_size,
+                        1 if item.is_animated else 0,
+                        item.file_path,
+                        ts,
+                    ),
+                )
+
+        if conn is not None:
+            _write(conn)
+            return
+        with self.db.transaction() as tx:
+            _write(tx)
+
+    def list_unhashed_image_records(self) -> list[RecordModel]:
+        with self.db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT r.* FROM records r
+                LEFT JOIN image_hashes h ON h.seq = r.seq
+                WHERE r.kind = 'image' AND r.file_path != '' AND h.id IS NULL
+                ORDER BY r.seq ASC;
+                """
+            ).fetchall()
+            return [_row_to_record(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Collections & Hard-Isolated Random Pools
+    # ------------------------------------------------------------------
+
+    def list_collections(self, kind: str = "") -> list[CollectionModel]:
+        with self.db.read() as conn:
+            where = "WHERE c.kind = ?" if kind in ("person", "custom") else ""
+            params = [kind] if kind in ("person", "custom") else []
+            rows = conn.execute(
+                f"""
+                SELECT c.*, COUNT(ci.id) AS item_count
+                FROM collections c
+                LEFT JOIN collection_items ci ON ci.coll_id = c.id
+                {where}
+                GROUP BY c.id
+                ORDER BY c.kind ASC, c.id DESC;
+                """,
+                params,
+            ).fetchall()
+            alias_rows = conn.execute("SELECT coll_id, alias FROM collection_aliases ORDER BY id ASC;").fetchall()
+            aliases_map: dict[int, list[str]] = {}
+            for a in alias_rows:
+                aliases_map.setdefault(int(a["coll_id"]), []).append(a["alias"])
+
+            result: list[CollectionModel] = []
+            for r in rows:
+                cid = int(r["id"])
+                result.append(
+                    CollectionModel(
+                        id=cid,
+                        kind="person" if r["kind"] == "person" else "custom",
+                        name=r["name"],
+                        account=r["account"] or "",
+                        display=r["display"] or "",
+                        created_at=r["created_at"] or "",
+                        source=r["source"] or "",
+                        creator=r["creator"] or "",
+                        item_count=int(r["item_count"] or 0),
+                        aliases=aliases_map.get(cid, []),
+                    )
+                )
+            return result
+
+    def get_collection(self, coll_id: int) -> CollectionModel | None:
+        for coll in self.list_collections():
+            if coll.id == coll_id:
+                return coll
+        return None
+
+    def find_collection_by_name_or_alias(self, query: str) -> CollectionModel | None:
+        q = query.strip().lower()
+        if not q:
+            return None
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT id FROM collections
+                WHERE LOWER(name) = ? OR LOWER(display) = ?
+                LIMIT 1;
+                """,
+                (q, q),
+            ).fetchone()
+            if row:
+                return self.get_collection(int(row["id"]))
+            arow = conn.execute(
+                "SELECT coll_id FROM collection_aliases WHERE LOWER(alias) = ? LIMIT 1;",
+                (q,),
+            ).fetchone()
+            if arow:
+                return self.get_collection(int(arow["coll_id"]))
+        return None
+
+    def find_person_collection_by_accounts(self, accounts: list[str]) -> CollectionModel | None:
+        if not accounts:
+            return None
+        placeholders = ",".join("?" for _ in accounts)
+        with self.db.read() as conn:
+            row = conn.execute(
+                f"""
+                SELECT id FROM collections
+                WHERE kind = 'person' AND (LOWER(account) IN ({placeholders}) OR LOWER(name) IN ({placeholders}))
+                LIMIT 1;
+                """,
+                [*[a.lower() for a in accounts], *[a.lower() for a in accounts]],
+            ).fetchone()
+            if row:
+                return self.get_collection(int(row["id"]))
+        return None
+
+    def create_collection(
+        self,
+        *,
+        kind: str,
+        name: str,
+        account: str = "",
+        display: str = "",
+        source: str = "command",
+        creator: str = "",
+    ) -> CollectionModel:
+        kind_val = "person" if kind == "person" else "custom"
+        with self.db.transaction() as tx:
+            cur = tx.execute(
+                """
+                INSERT INTO collections (kind, name, account, display, created_at, source, creator)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (kind_val, name, account, display or name, now_created_at(), source, creator),
+            )
+            cid = int(cur.lastrowid)
+        coll = self.get_collection(cid)
+        assert coll is not None
+        return coll
+
+    def delete_collection(self, coll_id: int) -> list[str]:
+        """Delete a collection and its items/aliases; return orphaned upload file paths."""
+        with self.db.transaction() as tx:
+            rows = tx.execute(
+                "SELECT file_path FROM collection_items WHERE coll_id = ? AND seq = 0 AND file_path != '';",
+                (coll_id,),
+            ).fetchall()
+            candidate_paths = {r["file_path"] for r in rows}
+            tx.execute("DELETE FROM collection_items WHERE coll_id = ?;", (coll_id,))
+            tx.execute("DELETE FROM collection_aliases WHERE coll_id = ?;", (coll_id,))
+            tx.execute("DELETE FROM collections WHERE id = ?;", (coll_id,))
+
+            orphans: list[str] = []
+            for fp in candidate_paths:
+                ref_rec = tx.execute("SELECT 1 FROM records WHERE file_path = ? LIMIT 1;", (fp,)).fetchone()
+                ref_ci = tx.execute("SELECT 1 FROM collection_items WHERE file_path = ? LIMIT 1;", (fp,)).fetchone()
+                if not ref_rec and not ref_ci:
+                    orphans.append(fp)
+            return orphans
+
+    def add_collection_item(
+        self,
+        *,
+        coll_id: int,
+        seq: int = 0,
+        file_path: str = "",
+        kind: str = "image",
+        added_by: str = "",
+    ) -> CollectionItemModel:
+        kind_val = "text" if kind == "text" else "image"
+        with self.db.transaction() as tx:
+            cur = tx.execute(
+                """
+                INSERT INTO collection_items (coll_id, seq, file_path, kind, created_at, added_by)
+                VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (coll_id, int(seq), file_path, kind_val, now_created_at(), added_by),
+            )
+            item_id = int(cur.lastrowid)
+        item = self.get_collection_item(item_id)
+        assert item is not None
+        return item
+
+    def get_collection_item(self, item_id: int) -> CollectionItemModel | None:
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT ci.*,
+                       COALESCE(r.content, '') AS content,
+                       COALESCE(r.sender, '') AS sender,
+                       COALESCE(r.sender_name, '') AS sender_name,
+                       COALESCE(r.sent_at, 0) AS sent_at,
+                       COALESCE(r.no_card, 0) AS no_card
+                FROM collection_items ci
+                LEFT JOIN records r ON ci.seq > 0 AND r.seq = ci.seq
+                WHERE ci.id = ?;
+                """,
+                (item_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return self._row_to_collection_item(row)
+
+    def list_collection_items(self, coll_id: int) -> list[CollectionItemModel]:
+        with self.db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT ci.*,
+                       COALESCE(r.content, '') AS content,
+                       COALESCE(r.sender, '') AS sender,
+                       COALESCE(r.sender_name, '') AS sender_name,
+                       COALESCE(r.sent_at, 0) AS sent_at,
+                       COALESCE(r.no_card, 0) AS no_card
+                FROM collection_items ci
+                LEFT JOIN records r ON ci.seq > 0 AND r.seq = ci.seq
+                WHERE ci.coll_id = ?
+                ORDER BY ci.id DESC;
+                """,
+                (coll_id,),
+            ).fetchall()
+            return [self._row_to_collection_item(r) for r in rows]
+
+    def remove_collection_item(self, item_id: int) -> str | None:
+        with self.db.transaction() as tx:
+            row = tx.execute("SELECT seq, file_path FROM collection_items WHERE id = ?;", (item_id,)).fetchone()
+            if not row:
+                return None
+            fp = row["file_path"] or ""
+            seq = int(row["seq"] or 0)
+            tx.execute("DELETE FROM collection_items WHERE id = ?;", (item_id,))
+            if seq == 0 and fp:
+                ref_rec = tx.execute("SELECT 1 FROM records WHERE file_path = ? LIMIT 1;", (fp,)).fetchone()
+                ref_ci = tx.execute("SELECT 1 FROM collection_items WHERE file_path = ? LIMIT 1;", (fp,)).fetchone()
+                if not ref_rec and not ref_ci:
+                    return fp
+            return None
+
+    def add_collection_alias(self, coll_id: int, alias: str, created_by: str = "") -> None:
+        clean = alias.strip()
+        if not clean:
+            raise ValueError("Alias cannot be empty")
+        with self.db.transaction() as tx:
+            existing = tx.execute(
+                "SELECT id FROM collection_aliases WHERE LOWER(alias) = LOWER(?);",
+                (clean,),
+            ).fetchone()
+            if existing:
+                raise ValueError(f"别名已存在: {clean}")
+            tx.execute(
+                """
+                INSERT INTO collection_aliases (coll_id, alias, created_by, created_at)
+                VALUES (?, ?, ?, ?);
+                """,
+                (coll_id, clean, created_by, now_created_at()),
+            )
+
+    def remove_collection_alias(self, coll_id: int, alias: str) -> None:
+        with self.db.transaction() as tx:
+            tx.execute(
+                "DELETE FROM collection_aliases WHERE coll_id = ? AND LOWER(alias) = LOWER(?);",
+                (coll_id, alias.strip()),
+            )
+
+    # HARD-ISOLATED RANDOM POOLS (Spec Section 2.1)
+
+    def pick_random_quote_pool(self) -> tuple[str, RecordModel | CollectionItemModel] | None:
+        """HARD ISOLATION: picks ONLY from records or 'person' collections, NEVER 'custom'."""
+        with self.db.read() as conn:
+            rec_count = int(conn.execute("SELECT COUNT(*) FROM records;").fetchone()[0])
+            person_standalone_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM collection_items ci
+                    JOIN collections c ON c.id = ci.coll_id
+                    WHERE c.kind = 'person' AND (ci.seq IS NULL OR ci.seq = 0);
+                    """
+                ).fetchone()[0]
+            )
+            total = rec_count + person_standalone_count
+            if total == 0:
+                return None
+
+            # Weighted uniform selection across records + standalone person collection items
+            row = conn.execute(
+                """
+                SELECT src, item_id FROM (
+                    SELECT 'record' AS src, seq AS item_id FROM records
+                    UNION ALL
+                    SELECT 'person_item' AS src, ci.id AS item_id
+                    FROM collection_items ci
+                    JOIN collections c ON c.id = ci.coll_id
+                    WHERE c.kind = 'person' AND (ci.seq IS NULL OR ci.seq = 0)
+                ) ORDER BY RANDOM() LIMIT 1;
+                """
+            ).fetchone()
+            if not row:
+                return None
+            if row["src"] == "record":
+                rec = self.get_record(int(row["item_id"]))
+                return ("record", rec) if rec else None
+            item = self.get_collection_item(int(row["item_id"]))
+            return ("person_item", item) if item else None
+
+    def pick_random_custom_pool(self) -> CollectionItemModel | None:
+        """HARD ISOLATION: picks ONLY from 'custom' collections, NEVER records or 'person'."""
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT ci.id
+                FROM collection_items ci
+                JOIN collections c ON c.id = ci.coll_id
+                WHERE c.kind = 'custom'
+                ORDER BY RANDOM() LIMIT 1;
+                """
+            ).fetchone()
+            if not row:
+                return None
+            return self.get_collection_item(int(row["id"]))
+
+    def pick_random_from_collection(self, coll_id: int) -> CollectionItemModel | None:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT id FROM collection_items WHERE coll_id = ? ORDER BY RANDOM() LIMIT 1;",
+                (coll_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return self.get_collection_item(int(row["id"]))
+
+    @staticmethod
+    def _row_to_collection_item(row: sqlite3.Row) -> CollectionItemModel:
+        return CollectionItemModel(
+            id=int(row["id"]),
+            coll_id=int(row["coll_id"]),
+            seq=int(row["seq"] or 0),
+            file_path=row["file_path"] or "",
+            kind="text" if row["kind"] == "text" else "image",
+            created_at=row["created_at"] or "",
+            added_by=row["added_by"] or "",
+            content=row["content"] or "",
+            sender=row["sender"] or "",
+            sender_name=row["sender_name"] or "",
+            sent_at=int(row["sent_at"] or 0),
+            no_card=1 if int(row["no_card"] or 0) else 0,
+        )

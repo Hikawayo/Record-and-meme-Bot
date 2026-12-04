@@ -1,0 +1,690 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Archive,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { apiForm, apiGet, apiJson } from '../lib/api';
+
+interface IdentityRule {
+  name: string;
+  pattern: string;
+  replace: string;
+}
+
+interface ConfigData {
+  app: { debug_mode: boolean; dry_run: boolean; log_level: string };
+  web_admin: { host: string; port: number; allow_debug_quick_admin: boolean };
+  bridge: {
+    enabled: boolean;
+    ws_url: string;
+    ops_base_url: string;
+    min_send_interval_ms: number;
+  };
+  governance: {
+    admin_accounts: string[];
+    collection_group_whitelist: string[];
+    max_message_age_seconds: number;
+    group_cooldown_seconds: number;
+    quiet_hours_start: string;
+    quiet_hours_end: string;
+    meme_quota_limit: number;
+    meme_quota_window_seconds: number;
+    quota_warn_recall_seconds: number;
+  };
+  commands: {
+    prefixes: string[];
+    record_synonyms: string[];
+    pure_image_keyword: string;
+    custom_pool_aliases: string[];
+    leaderboard_default_limit: number;
+    leaderboard_show_hits: boolean;
+  };
+  identity: {
+    normalize_lowercase: boolean;
+    rules: IdentityRule[];
+  };
+  media: {
+    phash_replace_threshold: number;
+    dhash_replace_threshold: number;
+    phash_similar_threshold: number;
+    dhash_similar_threshold: number;
+    similar_action: 'warn_skip' | 'warn_save';
+  };
+  meme_engine: {
+    base_url: string;
+    mock_mode: 'auto' | 'always' | 'never';
+    random_avoid_recent: number;
+    autofill_quote_text: boolean;
+  };
+}
+
+interface BackupEntry {
+  filename: string;
+  size: number;
+  modified_at: string;
+}
+
+interface MemberGroup {
+  canonical: string;
+  members: string[];
+  display_name: string;
+  wids: string[];
+  has_avatar: boolean;
+  avatar_width: number;
+  avatar_height: number;
+}
+
+interface SettingsTabProps {
+  onToast: (msg: string) => void;
+  onConfigChanged: () => Promise<void>;
+}
+
+const splitCsv = (s: string) =>
+  s
+    .split(/[,，\n]/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+
+export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChanged }) => {
+  const [cfg, setCfg] = useState<ConfigData | null>(null);
+  const [backups, setBackups] = useState<BackupEntry[]>([]);
+  const [paused, setPaused] = useState(false);
+  const [members, setMembers] = useState<MemberGroup[]>([]);
+  const [saving, setSaving] = useState(false);
+
+  // Avatar upload form
+  const [avAccount, setAvAccount] = useState('');
+  const [avName, setAvName] = useState('');
+  const [avWid, setAvWid] = useState('');
+  const [avTarget, setAvTarget] = useState<'avatars' | 'meme_avatars'>('avatars');
+  const [avFile, setAvFile] = useState<File | null>(null);
+  const [avatarSalt, setAvatarSalt] = useState(0);
+
+  const loadSettings = useCallback(async () => {
+    try {
+      const res = await apiGet<{
+        config: ConfigData;
+        backups: BackupEntry[];
+        paused: boolean;
+        members: MemberGroup[];
+      }>('/api/settings');
+      setCfg(res.config);
+      setBackups(res.backups);
+      setPaused(res.paused);
+      setMembers(res.members);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '加载设置失败');
+    }
+  }, [onToast]);
+
+  useEffect(() => {
+    void loadSettings();
+  }, [loadSettings]);
+
+  const handleSave = async () => {
+    if (!cfg) return;
+    setSaving(true);
+    try {
+      const res = await apiJson<{ config: ConfigData; backups: BackupEntry[] }>('/api/settings', 'PUT', {
+        config: cfg,
+      });
+      setCfg(res.config);
+      setBackups(res.backups);
+      await onConfigChanged();
+      onToast('配置已保存并热重载（已自动备份上一版）');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存配置失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTogglePause = async () => {
+    try {
+      const res = await apiJson<{ paused: boolean }>('/api/settings/service/pause', 'POST', {
+        paused: !paused,
+      });
+      setPaused(res.paused);
+      onToast(res.paused ? '已暂停消息处理' : '已恢复消息处理');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换失败');
+    }
+  };
+
+  const handleHotReload = async () => {
+    try {
+      await apiJson('/api/settings/reload', 'POST');
+      await loadSettings();
+      await onConfigChanged();
+      onToast('已从磁盘热重载 data/config.toml');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '热重载失败');
+    }
+  };
+
+  const handleManualBackup = async () => {
+    try {
+      const res = await apiJson<{ filename: string; backups: BackupEntry[] }>('/api/settings/backup', 'POST');
+      setBackups(res.backups);
+      onToast(`已创建配置备份：${res.filename}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '备份失败');
+    }
+  };
+
+  const handleRestore = async (filename: string) => {
+    if (!window.confirm(`确认恢复配置备份 ${filename}？`)) return;
+    try {
+      const res = await apiJson<{ config: ConfigData; backups: BackupEntry[] }>('/api/settings/restore', 'POST', {
+        filename,
+      });
+      setCfg(res.config);
+      setBackups(res.backups);
+      await onConfigChanged();
+      onToast(`已恢复配置 ${filename}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '恢复失败');
+    }
+  };
+
+  const handleUploadAvatar = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!avAccount.trim() || !avFile) {
+      onToast('请填写账号并选择头像图片');
+      return;
+    }
+    const form = new FormData();
+    form.append('account', avAccount.trim());
+    form.append('display_name', avName.trim());
+    form.append('wid', avWid.trim());
+    form.append('target', avTarget);
+    form.append('file', avFile);
+    try {
+      const res = await apiForm<{ members: MemberGroup[] }>('/api/settings/avatars', form);
+      setMembers(res.members);
+      setAvAccount('');
+      setAvName('');
+      setAvWid('');
+      setAvFile(null);
+      setAvatarSalt((s) => s + 1);
+      onToast('本地头像已绑定并刷新等价组索引');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '头像上传失败');
+    }
+  };
+
+  if (!cfg) {
+    return <div className="c-card">正在读取配置…</div>;
+  }
+
+  return (
+    <div className="a2ui-col" style={{ gap: 18 }}>
+      {/* Service Control Bar */}
+      <div className="c-section">
+        <div className="toolbar" style={{ marginBottom: 0 }}>
+          <button type="button" className="c-btn-cta" onClick={() => void handleSave()} disabled={saving}>
+            <Save size={15} />
+            <span>保存并热重载</span>
+          </button>
+          <button type="button" className="c-btn-chip" onClick={() => void handleHotReload()}>
+            <RefreshCw size={14} />
+            <span>从磁盘重载</span>
+          </button>
+          <button
+            type="button"
+            className={`c-btn-chip ${paused ? 'active' : ''}`}
+            onClick={() => void handleTogglePause()}
+          >
+            {paused ? <Play size={14} /> : <Pause size={14} />}
+            <span>{paused ? '恢复处理' : '暂停处理'}</span>
+          </button>
+          <button type="button" className="c-btn-chip" onClick={() => void handleManualBackup()}>
+            <Archive size={14} />
+            <span>立即备份</span>
+          </button>
+          <div className="spacer" />
+          <button
+            type="button"
+            className="c-btn-chip"
+            onClick={async () => {
+              await apiJson('/api/settings/service/restart-bridge', 'POST');
+              onToast('已重启本地 Bridge 客户端连接');
+            }}
+          >
+            <RotateCcw size={14} />
+            <span>重启 WS 客户端</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Business Config Sections (NO legacy polling interval!) */}
+      <div className="a2ui-row">
+        <div className="c-card a2ui-col">
+          <strong style={{ color: 'var(--ink-deep)' }}>运行与 Chat Bridge</strong>
+
+          <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
+            <label className="a2ui-checkbox">
+              <input
+                type="checkbox"
+                checked={cfg.app.debug_mode}
+                onChange={(e) => setCfg({ ...cfg, app: { ...cfg.app, debug_mode: e.target.checked } })}
+              />
+              <span>调试模式（模拟群聊）</span>
+            </label>
+            <label className="a2ui-checkbox">
+              <input
+                type="checkbox"
+                checked={cfg.app.dry_run}
+                onChange={(e) => setCfg({ ...cfg, app: { ...cfg.app, dry_run: e.target.checked } })}
+              />
+              <span>干跑模式 (Dry-Run)</span>
+            </label>
+            <label className="a2ui-checkbox">
+              <input
+                type="checkbox"
+                checked={cfg.bridge.enabled}
+                onChange={(e) => setCfg({ ...cfg, bridge: { ...cfg.bridge, enabled: e.target.checked } })}
+              />
+              <span>启用 Bridge WS</span>
+            </label>
+          </div>
+
+          <div>
+            <label className="c-label">Bridge WS 地址</label>
+            <input
+              className="c-input"
+              value={cfg.bridge.ws_url}
+              onChange={(e) => setCfg({ ...cfg, bridge: { ...cfg.bridge, ws_url: e.target.value } })}
+            />
+          </div>
+          <div>
+            <label className="c-label">Bridge HTTP 运维根地址</label>
+            <input
+              className="c-input"
+              value={cfg.bridge.ops_base_url}
+              onChange={(e) => setCfg({ ...cfg, bridge: { ...cfg.bridge, ops_base_url: e.target.value } })}
+            />
+          </div>
+          <div>
+            <label className="c-label">全局最小发送间隔 (ms)</label>
+            <input
+              className="c-input tabular"
+              type="number"
+              min={0}
+              value={cfg.bridge.min_send_interval_ms}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  bridge: { ...cfg.bridge, min_send_interval_ms: Number(e.target.value) || 0 },
+                })
+              }
+            />
+          </div>
+          <div>
+            <label className="c-label">表情引擎地址 (meme-generator-rs)</label>
+            <input
+              className="c-input"
+              value={cfg.meme_engine.base_url}
+              onChange={(e) => setCfg({ ...cfg, meme_engine: { ...cfg.meme_engine, base_url: e.target.value } })}
+            />
+          </div>
+          <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+            <div style={{ flex: 1 }}>
+              <label className="c-label">离线 Mock 策略</label>
+              <select
+                className="c-select"
+                value={cfg.meme_engine.mock_mode}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    meme_engine: { ...cfg.meme_engine, mock_mode: e.target.value as 'auto' | 'always' | 'never' },
+                  })
+                }
+              >
+                <option value="auto">auto（断连自动降级）</option>
+                <option value="always">always（仅本地 Mock）</option>
+                <option value="never">never（仅真实引擎）</option>
+              </select>
+            </div>
+            <label className="a2ui-checkbox" style={{ paddingTop: 18 }}>
+              <input
+                type="checkbox"
+                checked={cfg.meme_engine.autofill_quote_text}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    meme_engine: { ...cfg.meme_engine, autofill_quote_text: e.target.checked },
+                  })
+                }
+              />
+              <span>缺台词自动补语录</span>
+            </label>
+          </div>
+        </div>
+
+        <div className="c-card a2ui-col">
+          <strong style={{ color: 'var(--ink-deep)' }}>权限治理与指令配置</strong>
+
+          <div>
+            <label className="c-label">管理员账号白名单（逗号分隔）</label>
+            <input
+              className="c-input"
+              value={cfg.governance.admin_accounts.join(', ')}
+              onChange={(e) =>
+                setCfg({ ...cfg, governance: { ...cfg.governance, admin_accounts: splitCsv(e.target.value) } })
+              }
+            />
+          </div>
+          <div>
+            <label className="c-label">合集群白名单（留空不限制）</label>
+            <input
+              className="c-input"
+              value={cfg.governance.collection_group_whitelist.join(', ')}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  governance: { ...cfg.governance, collection_group_whitelist: splitCsv(e.target.value) },
+                })
+              }
+            />
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+            <div>
+              <label className="c-label">表情窗口限额</label>
+              <input
+                className="c-input tabular"
+                type="number"
+                value={cfg.governance.meme_quota_limit}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    governance: { ...cfg.governance, meme_quota_limit: Number(e.target.value) || 1 },
+                  })
+                }
+              />
+            </div>
+            <div>
+              <label className="c-label">窗口秒数</label>
+              <input
+                className="c-input tabular"
+                type="number"
+                value={cfg.governance.meme_quota_window_seconds}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    governance: { ...cfg.governance, meme_quota_window_seconds: Number(e.target.value) || 60 },
+                  })
+                }
+              />
+            </div>
+            <div>
+              <label className="c-label">超额撤回(秒)</label>
+              <input
+                className="c-input tabular"
+                type="number"
+                value={cfg.governance.quota_warn_recall_seconds}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    governance: { ...cfg.governance, quota_warn_recall_seconds: Number(e.target.value) || 0 },
+                  })
+                }
+              />
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div>
+              <label className="c-label">静默开始 (HH:MM)</label>
+              <input
+                className="c-input"
+                placeholder="例如 23:30"
+                value={cfg.governance.quiet_hours_start}
+                onChange={(e) =>
+                  setCfg({ ...cfg, governance: { ...cfg.governance, quiet_hours_start: e.target.value } })
+                }
+              />
+            </div>
+            <div>
+              <label className="c-label">静默结束 (HH:MM)</label>
+              <input
+                className="c-input"
+                placeholder="例如 07:30"
+                value={cfg.governance.quiet_hours_end}
+                onChange={(e) =>
+                  setCfg({ ...cfg, governance: { ...cfg.governance, quiet_hours_end: e.target.value } })
+                }
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="c-label">自定义合集随机池触发别名（硬隔离 custom 池）</label>
+            <input
+              className="c-input"
+              value={cfg.commands.custom_pool_aliases.join(', ')}
+              onChange={(e) =>
+                setCfg({ ...cfg, commands: { ...cfg.commands, custom_pool_aliases: splitCsv(e.target.value) } })
+              }
+            />
+          </div>
+
+          <div>
+            <label className="c-label">引用记录触发同义词</label>
+            <input
+              className="c-input"
+              value={cfg.commands.record_synonyms.join(', ')}
+              onChange={(e) =>
+                setCfg({ ...cfg, commands: { ...cfg.commands, record_synonyms: splitCsv(e.target.value) } })
+              }
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Configurable Identity Regex Pipeline */}
+      <div className="c-card a2ui-col">
+        <div className="toolbar" style={{ marginBottom: 0 }}>
+          <strong style={{ color: 'var(--ink-deep)' }}>账号归一化正则管线 (identity.rules)</strong>
+          <div className="spacer" />
+          <button
+            type="button"
+            className="c-btn-chip"
+            onClick={() =>
+              setCfg({
+                ...cfg,
+                identity: {
+                  ...cfg.identity,
+                  rules: [...cfg.identity.rules, { name: 'custom_rule', pattern: '^([a-z0-9]+)$', replace: '\\1' }],
+                },
+              })
+            }
+          >
+            <Plus size={14} />
+            <span>新增规则</span>
+          </button>
+        </div>
+
+        {cfg.identity.rules.map((rule, idx) => (
+          <div key={idx} style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr 0.7fr auto', gap: 8 }}>
+            <input
+              className="c-input"
+              value={rule.name}
+              placeholder="规则名"
+              onChange={(e) => {
+                const next = [...cfg.identity.rules];
+                next[idx] = { ...rule, name: e.target.value };
+                setCfg({ ...cfg, identity: { ...cfg.identity, rules: next } });
+              }}
+            />
+            <input
+              className="c-input"
+              value={rule.pattern}
+              placeholder="正则表达式"
+              onChange={(e) => {
+                const next = [...cfg.identity.rules];
+                next[idx] = { ...rule, pattern: e.target.value };
+                setCfg({ ...cfg, identity: { ...cfg.identity, rules: next } });
+              }}
+            />
+            <input
+              className="c-input"
+              value={rule.replace}
+              placeholder="替换模板"
+              onChange={(e) => {
+                const next = [...cfg.identity.rules];
+                next[idx] = { ...rule, replace: e.target.value };
+                setCfg({ ...cfg, identity: { ...cfg.identity, rules: next } });
+              }}
+            />
+            <button
+              type="button"
+              className="c-btn-chip danger"
+              onClick={() => {
+                const next = cfg.identity.rules.filter((_, i) => i !== idx);
+                setCfg({ ...cfg, identity: { ...cfg.identity, rules: next } });
+              }}
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {/* Local Member Avatar Binding & Config Backups */}
+      <div className="a2ui-row">
+        <div className="c-card a2ui-col">
+          <strong style={{ color: 'var(--ink-deep)' }}>成员本地头像上传与等价组管理</strong>
+
+          <form onSubmit={(e) => void handleUploadAvatar(e)} className="c-section a2ui-col" style={{ gap: 10 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <input
+                className="c-input"
+                value={avAccount}
+                placeholder="账号（如 u001）"
+                onChange={(e) => setAvAccount(e.target.value)}
+              />
+              <input
+                className="c-input"
+                value={avName}
+                placeholder="显示名（可选）"
+                onChange={(e) => setAvName(e.target.value)}
+              />
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <input
+                className="c-input"
+                value={avWid}
+                placeholder="关联 wid（可选，同 wid 自动归并）"
+                onChange={(e) => setAvWid(e.target.value)}
+              />
+              <select
+                className="c-select"
+                value={avTarget}
+                onChange={(e) => setAvTarget(e.target.value as 'avatars' | 'meme_avatars')}
+              >
+                <option value="avatars">存入 data/avatars/</option>
+                <option value="meme_avatars">存入 data/meme_avatars/</option>
+              </select>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                type="file"
+                accept="image/*"
+                className="c-input"
+                onChange={(e) => setAvFile(e.target.files?.[0] || null)}
+              />
+              <button type="submit" className="c-btn-cta">
+                <Upload size={14} />
+                <span>上传绑定</span>
+              </button>
+            </div>
+          </form>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 10 }}>
+            {members.map((m) => (
+              <div key={m.canonical} className="c-slot" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                {m.has_avatar ? (
+                  <img
+                    src={`/api/media/avatar/${encodeURIComponent(m.canonical)}?v=${avatarSalt}`}
+                    alt={m.canonical}
+                    style={{ width: 42, height: 42, borderRadius: 10, objectFit: 'cover', flexShrink: 0 }}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      width: 42,
+                      height: 42,
+                      borderRadius: 10,
+                      background: 'var(--brand)',
+                      color: '#fff',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontWeight: 700,
+                      flexShrink: 0,
+                    }}
+                  >
+                    {m.display_name.slice(0, 1).toUpperCase()}
+                  </div>
+                )}
+                <div style={{ minWidth: 0, fontSize: 13 }}>
+                  <div style={{ fontWeight: 700, color: 'var(--ink-deep)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {m.display_name}
+                  </div>
+                  <div className="tabular" style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                    {m.members.join(' / ')}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="c-card a2ui-col">
+          <strong style={{ color: 'var(--ink-deep)' }}>配置历史备份</strong>
+          {backups.length === 0 ? (
+            <div style={{ color: 'var(--ink-muted)', fontSize: 13 }}>暂无备份文件</div>
+          ) : (
+            <table className="c-table">
+              <thead>
+                <tr>
+                  <th>文件名</th>
+                  <th>时间</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {backups.map((b) => (
+                  <tr key={b.filename}>
+                    <td style={{ fontSize: 12 }}>{b.filename}</td>
+                    <td className="tabular" style={{ fontSize: 12 }}>
+                      {b.modified_at}
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button
+                        type="button"
+                        className="c-btn-chip"
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => void handleRestore(b.filename)}
+                      >
+                        恢复
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

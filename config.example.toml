@@ -1,0 +1,164 @@
+# ==============================================================================
+# Record-and-meme-Bot 示例配置文件 (config.example.toml)
+# 使用方式：首次启动会自动复制到 data/config.toml；请仅修改 data/config.toml，
+# 切勿将包含真实群号、口令或私有规则的 data/config.toml 提交到公开仓库。
+# ==============================================================================
+
+[app]
+# 运行数据目录（相对项目根目录）
+data_dir = "data"
+# SQLite 数据库文件名（位于 data_dir 下）
+db_filename = "bot.db"
+# 调试模式：开启后 Web 后台展示「模拟群聊」Tab，且允许离线拦截下行发送
+debug_mode = true
+# 干跑模式：仅执行解析与日志记录，不向真实 Bridge 发送消息
+dry_run = false
+# 日志级别：DEBUG / INFO / WARNING / ERROR
+log_level = "INFO"
+
+[web_admin]
+# Web 管理后台监听地址与端口（默认仅本机回环访问）
+host = "127.0.0.1"
+port = 8080
+# 管理员登录口令（生产环境请修改为强口令；访客无需登录可只读浏览前 3 个 Tab）
+admin_password = "change-me-in-data-config"
+# 调试模式下是否允许一键本地管理员快捷登录
+allow_debug_quick_admin = true
+# 会话有效期（小时）
+session_ttl_hours = 72
+
+[bridge]
+# 是否在启动时自动连接本地 Chat Bridge WebSocket
+enabled = true
+# 双向业务数据通道 WebSocket 地址
+ws_url = "ws://127.0.0.1:4090/events"
+# 本地运维 HTTP 接口根地址
+ops_base_url = "http://127.0.0.1:4091"
+# 全局最小发送间隔（毫秒，建议不低于 6000 ms 防风控刷屏）
+min_send_interval_ms = 6000
+# WS 断线重连基础退避与最大退避（秒）
+reconnect_min_seconds = 1.0
+reconnect_max_seconds = 60.0
+# HTTP 运维请求超时（秒）
+ops_timeout_seconds = 8.0
+
+[bridge.protocol]
+# 下行 WS 动作信封字段映射（可按不同 Bridge 版本自由覆写）
+action_field = "action"
+# 若为非空字符串（如 "params"），参数嵌套在该字段下；若为空串则平铺到顶层
+params_field = "params"
+echo_field = "echo"
+action_send_text = "send_text"
+action_send_image = "send_image"
+action_recall = "recall"
+# 回执中提取已发送消息 ID 的点分路径（兼容多种回执结构，按顺序尝试）
+receipt_message_id_paths = ["data.message_id", "message_id", "result.message_id"]
+
+[bridge.ops_endpoints]
+# 本地 HTTP 运维接口 5 个可配置路径
+status = "/status"
+health = "/health"
+reload = "/reload"
+reconnect = "/reconnect"
+restart_upstream = "/restart_upstream"
+
+[governance]
+# 管理员账号白名单（支持等价组自动匹配）
+admin_accounts = ["u004"]
+# 允许使用合集类指令的群白名单（留空表示不限制，方便本地快速测试）
+collection_group_whitelist = []
+# 消息 ID 去重滑动窗口大小
+dedup_window_size = 2000
+# 忽略早于该秒数的过期历史消息（0 表示不跳过）
+max_message_age_seconds = 180
+# 群级主动出图冷却（秒）
+group_cooldown_seconds = 2
+# 静默时段（留空则全天运行，支持跨午夜如 "23:30" 到 "07:30"）
+quiet_hours_start = ""
+quiet_hours_end = ""
+# 表情包按人滑动窗口限额
+meme_quota_limit = 5
+meme_quota_window_seconds = 300
+# 触发超额提示后自动撤回提示消息的延迟（秒）
+quota_warn_recall_seconds = 8
+
+[commands]
+# 主指令前缀列表
+prefixes = ["/"]
+# 引用记录触发同义词（无需前缀）
+record_synonyms = [
+  "记录这个",
+  "记录这张",
+  "记下这个",
+  "记录此条",
+  "记下这条",
+  "记录一下",
+  "记住这个",
+]
+# 引用记录追加该关键词时标记 no_card=1（后续默认只发原图）
+pure_image_keyword = "纯图片"
+# 自定义合集池随机指令触发词（硬隔离：仅从 custom 合集抽图）
+custom_pool_aliases = ["随机图片", "随机照片"]
+# 排行榜默认展示条数
+leaderboard_default_limit = 10
+# 排行榜是否附带「热门含典量」榜（按 hit_count 排序）
+leaderboard_show_hits = true
+
+[identity]
+# 是否开启账号归一化正则管线
+normalize_lowercase = true
+
+# 可配置账号基干提取正则管线（按顺序命中第一条即返回第 1 捕获组）
+# 公开示例仅展示通用格式，实际私有规则请在 data/config.toml 中自行维护
+[[identity.rules]]
+name = "strip_single_letter_prefix_keep_leading_zeros"
+pattern = "^[a-z]?(\\d{3,})$"
+replace = "\\1"
+
+[[identity.rules]]
+name = "keep_alnum_prefixed_id"
+pattern = "^([a-z]{1,2}\\d{3,})$"
+replace = "\\1"
+
+[media]
+# 缩略图最大边长（像素）
+thumbnail_max_size = 420
+# 临时渲染目录缓存过期清理时间（小时）
+temp_ttl_hours = 12
+# 三哈希去重与高清替换阈值（64-bit 汉明距离）
+phash_replace_threshold = 6
+dhash_replace_threshold = 6
+phash_similar_threshold = 10
+dhash_similar_threshold = 10
+# 触发高清替换的面积提升倍数或同面积体积提升倍数
+hd_area_ratio = 1.15
+hd_size_ratio = 1.25
+# 相似但未触发高清替换时的处理：warn_skip（仅提示疑似相似不重复入库）或 warn_save
+similar_action = "warn_skip"
+
+[card_renderer]
+# 自定义字体路径（留空时自动检测系统可用中文字体，如 msyh.ttc / NotoSansCJK）
+font_path = ""
+# 画布宽度自适应区间（像素）
+min_width = 460
+max_width = 760
+# 动图语录卡最大渲染帧数（保护无独显桌面机内存与速度）
+max_animated_frames = 60
+# 语录卡头像边长（像素）
+avatar_size = 72
+
+[meme_engine]
+# 本地 meme-generator-rs 服务地址
+base_url = "http://127.0.0.1:2233"
+# 请求超时（秒）
+timeout_seconds = 20.0
+# 离线 Mock 模式："auto"（无法连接本地引擎时自动降级为内置 Mock）、"always"、"never"
+mock_mode = "auto"
+# /随机表情 避开最近使用过的模板数
+random_avoid_recent = 8
+# 模板缺少台词时，自动从目标账号历史纯文本语录中随机抽一句填入
+autofill_quote_text = true
+# 被管理员禁用的表情包模板 key 列表
+disabled_memes = []
+# 表情库预览图缓存过期小时数
+preview_cache_hours = 168

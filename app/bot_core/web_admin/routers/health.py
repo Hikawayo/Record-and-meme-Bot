@@ -1,0 +1,47 @@
+"""Health tab REST endpoints & Bridge HTTP ops control proxy."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Request
+
+from bot_core import __version__
+
+router = APIRouter(prefix="/api/health", tags=["health"])
+
+
+@router.get("/ping")
+async def health_ping(request: Request):
+    """Lightweight unauthenticated liveness endpoint used by update.bat health verification."""
+    rt = request.app.state.runtime
+    return {
+        "status": "ok",
+        "version": __version__,
+        "uptime_seconds": rt.uptime_seconds(),
+    }
+
+
+@router.get("")
+async def get_health_overview(request: Request):
+    request.app.state.auth.require_admin(request)
+    rt = request.app.state.runtime
+    return {
+        "version": __version__,
+        "uptime_seconds": rt.uptime_seconds(),
+        "schema_version": rt.db.get_schema_version(),
+        "bridge": rt.bridge.get_telemetry(),
+        "meme_engine": rt.meme_service.get_status(),
+        "quotas": rt.governance.get_quota_summary(),
+        "quiet_hours_active": rt.governance.is_quiet_hours(),
+        "stats": rt.repo.get_stats(),
+    }
+
+
+@router.post("/bridge-ops/{operation}")
+async def proxy_bridge_ops(request: Request, operation: str):
+    """Proxy all 5 configurable Bridge HTTP ops controls: status/health/reload/reconnect/restart_upstream."""
+    request.app.state.auth.require_admin(request)
+    rt = request.app.state.runtime
+    try:
+        return await rt.bridge.call_ops(operation)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
