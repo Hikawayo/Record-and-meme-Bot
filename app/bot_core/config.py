@@ -116,6 +116,11 @@ class IdentitySection(BaseModel):
                 replace=r"\1",
             ),
             IdentityRule(
+                name="strip_leading_letter_before_two_letter_prefix",
+                pattern=r"^[a-z]([a-z]{2}\d{3,})$",
+                replace=r"\1",
+            ),
+            IdentityRule(
                 name="keep_alnum_prefixed_id",
                 pattern=r"^([a-z]{1,2}\d{3,})$",
                 replace=r"\1",
@@ -138,10 +143,13 @@ class MediaSection(BaseModel):
 
 class CardRendererSection(BaseModel):
     font_path: str = ""
-    min_width: int = 460
+    min_width: int = 360
     max_width: int = 760
+    image_max_width: int = 320
+    image_max_height: int = 360
+    animated_format: Literal["gif", "webp"] = "gif"
     max_animated_frames: int = 60
-    avatar_size: int = 72
+    avatar_size: int = 60
 
 
 class MemeEngineSection(BaseModel):

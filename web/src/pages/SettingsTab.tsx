@@ -61,6 +61,12 @@ interface ConfigData {
     dhash_similar_threshold: number;
     similar_action: 'warn_skip' | 'warn_save';
   };
+  card_renderer: {
+    image_max_width: number;
+    image_max_height: number;
+    animated_format: 'gif' | 'webp';
+    max_animated_frames: number;
+  };
   meme_engine: {
     backend: 'auto' | 'rs_http' | 'py_http' | 'inprocess';
     base_url: string;
@@ -414,6 +420,89 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
               />
               <span>缺台词自动补语录</span>
             </label>
+          </div>
+
+          <hr className="a2ui-divider" />
+          <strong style={{ color: 'var(--ink-deep)' }}>语录卡片图片与动图设置</strong>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div>
+              <label className="c-label">内嵌图片最大宽度 (px)</label>
+              <input
+                className="c-input tabular"
+                type="number"
+                min={80}
+                max={1200}
+                value={cfg.card_renderer?.image_max_width ?? 320}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    card_renderer: {
+                      ...cfg.card_renderer,
+                      image_max_width: Math.max(80, Number(e.target.value) || 320),
+                    },
+                  })
+                }
+              />
+            </div>
+            <div>
+              <label className="c-label">内嵌图片最大高度 (px)</label>
+              <input
+                className="c-input tabular"
+                type="number"
+                min={80}
+                max={1200}
+                value={cfg.card_renderer?.image_max_height ?? 360}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    card_renderer: {
+                      ...cfg.card_renderer,
+                      image_max_height: Math.max(80, Number(e.target.value) || 360),
+                    },
+                  })
+                }
+              />
+            </div>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div>
+              <label className="c-label">动图语录卡格式</label>
+              <select
+                className="c-select"
+                value={cfg.card_renderer?.animated_format ?? 'gif'}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    card_renderer: {
+                      ...cfg.card_renderer,
+                      animated_format: e.target.value as 'gif' | 'webp',
+                    },
+                  })
+                }
+              >
+                <option value="gif">GIF（逐帧保色抖动，高兼容）</option>
+                <option value="webp">WebP（24位真彩无偏色）</option>
+              </select>
+            </div>
+            <div>
+              <label className="c-label">动图最大帧数</label>
+              <input
+                className="c-input tabular"
+                type="number"
+                min={10}
+                max={150}
+                value={cfg.card_renderer?.max_animated_frames ?? 60}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    card_renderer: {
+                      ...cfg.card_renderer,
+                      max_animated_frames: Math.max(10, Number(e.target.value) || 60),
+                    },
+                  })
+                }
+              />
+            </div>
           </div>
         </div>
 

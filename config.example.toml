@@ -123,6 +123,11 @@ pattern = "^[a-z]?(\\d{3,})$"
 replace = "\\1"
 
 [[identity.rules]]
+name = "strip_leading_letter_before_two_letter_prefix"
+pattern = "^[a-z]([a-z]{2}\\d{3,})$"
+replace = "\\1"
+
+[[identity.rules]]
 name = "keep_alnum_prefixed_id"
 pattern = "^([a-z]{1,2}\\d{3,})$"
 replace = "\\1"
@@ -147,12 +152,17 @@ similar_action = "warn_skip"
 # 自定义字体路径（留空时自动检测系统可用中文字体，如 msyh.ttc / NotoSansCJK）
 font_path = ""
 # 画布宽度自适应区间（像素）
-min_width = 460
+min_width = 360
 max_width = 760
+# 语录卡片内嵌图片/动图的最大宽度与最大高度（像素，均可在 Web 后台「设置」中随时调整）
+image_max_width = 320
+image_max_height = 360
+# 动图语录卡输出格式："gif"（最高兼容，采用逐帧优化调色板+抖动保色）或 "webp"（24位真彩不偏色，需聊天客户端支持动图 WebP）
+animated_format = "gif"
 # 动图语录卡最大渲染帧数（保护无独显桌面机内存与速度）
 max_animated_frames = 60
 # 语录卡头像边长（像素）
-avatar_size = 72
+avatar_size = 60
 
 [meme_engine]
 # 引擎后端模式："auto"（自动探测 Rust meme-generator-rs HTTP 或 Python HTTP）、"rs_http"、"py_http"、"inprocess"

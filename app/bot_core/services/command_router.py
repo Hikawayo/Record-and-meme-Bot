@@ -48,15 +48,25 @@ class CommandRouter:
         self.governance = governance
         self.bridge = bridge
         self._recent_messages: OrderedDict[str, BridgeEvent] = OrderedDict()
+        self._recent_images_by_name: OrderedDict[str, BridgeEvent] = OrderedDict()
         self._max_recent = 5000
 
     def cache_message(self, event: BridgeEvent) -> None:
-        if not event.message_id:
-            return
-        self._recent_messages[event.message_id] = event
-        self._recent_messages.move_to_end(event.message_id)
-        while len(self._recent_messages) > self._max_recent:
-            self._recent_messages.popitem(last=False)
+        if event.message_id:
+            self._recent_messages[event.message_id] = event
+            self._recent_messages.move_to_end(event.message_id)
+            while len(self._recent_messages) > self._max_recent:
+                self._recent_messages.popitem(last=False)
+
+        # Also index image segments by basename so reply_to placeholders like "[图片] XXX.png" can recover the image
+        for seg in event.image_segments():
+            raw_fp = (seg.file_path or "").replace("\\", "/")
+            fname = raw_fp.rsplit("/", 1)[-1].strip().lower() if raw_fp else ""
+            if fname:
+                self._recent_images_by_name[fname] = event
+                self._recent_images_by_name.move_to_end(fname)
+                while len(self._recent_images_by_name) > self._max_recent:
+                    self._recent_images_by_name.popitem(last=False)
 
     def get_cached_message(self, msg_id: str) -> BridgeEvent | None:
         return self._recent_messages.get(msg_id)
@@ -174,11 +184,38 @@ class CommandRouter:
                     return True
         return None
 
+    @staticmethod
+    def _extract_image_placeholder_filename(text: str) -> str:
+        """Detect Bridge image text placeholders such as '[图片] 7E90....png' and extract the filename."""
+        s = (text or "").strip()
+        m = re.match(r"^\[(?:图片|image|img)\]\s*(.+)$", s, re.IGNORECASE)
+        if not m:
+            return ""
+        candidate = m.group(1).strip().replace("\\", "/")
+        return candidate.rsplit("/", 1)[-1].strip()
+
     def _resolve_quoted_payload(self, event: BridgeEvent) -> dict[str, Any]:
         """Combine event.reply_to with cached original message to recover image/text/sender/sent_at."""
         assert event.reply_to is not None
         rep = event.reply_to
         cached = self.get_cached_message(rep.message_id) if rep.message_id else None
+
+        # Check extra fields that some Bridge versions attach directly on reply_to
+        rep_extra = rep.model_extra or {}
+        img_path = rep.image_path or str(rep_extra.get("file_path") or "")
+        img_url = rep.image_url or str(rep_extra.get("url") or "")
+        if not img_path and not img_url and isinstance(rep_extra.get("segments"), list):
+            for seg in rep_extra["segments"]:
+                if isinstance(seg, dict) and seg.get("type") == "image":
+                    img_path = str(seg.get("file_path") or "")
+                    img_url = str(seg.get("url") or "")
+                    if img_path or img_url:
+                        break
+
+        text = rep.text
+        placeholder_fname = self._extract_image_placeholder_filename(text)
+        if cached is None and placeholder_fname:
+            cached = self._recent_images_by_name.get(placeholder_fname.lower())
 
         sender_id = rep.sender_id or (cached.sender.user_id if cached else "")
         sender_name = rep.sender_nickname or (cached.sender.nickname if cached else "")
@@ -186,9 +223,6 @@ class CommandRouter:
             sender_name = self.identity.get_display_name(sender_id)
         sent_at = rep.sent_at or (cached.timestamp_ms() if cached else 0) or event.timestamp_ms() or now_sent_at_ms()
 
-        img_path = rep.image_path
-        img_url = rep.image_url
-        text = rep.text
         if cached is not None:
             imgs = cached.image_segments()
             if imgs and not img_path and not img_url:
@@ -196,6 +230,12 @@ class CommandRouter:
                 img_url = imgs[0].url
             if not text:
                 text = cached.plain_text()
+
+        # Last-chance lookup in local media_store if placeholder filename already exists locally
+        if not img_path and not img_url and placeholder_fname:
+            resolved_local = self.media_store.resolve_path(placeholder_fname)
+            if resolved_local and resolved_local.exists():
+                img_path = str(resolved_local)
 
         return {
             "message_id": rep.message_id,
@@ -205,6 +245,7 @@ class CommandRouter:
             "image_path": img_path,
             "image_url": img_url,
             "text": text,
+            "is_image_placeholder": bool(placeholder_fname),
         }
 
     # ------------------------------------------------------------------
@@ -247,6 +288,15 @@ class CommandRouter:
                 msg = f"已记录 #{res.seq}{suffix}{sim_hint}"
             await self.bridge.send_text(event.chat_id, msg, source=source)
             return {"handled": True, "command": "record", "status": res.status, "seq": res.seq}
+
+        # Never silently save an unresolved "[图片] filename.png" placeholder as a text quote!
+        if quoted.get("is_image_placeholder"):
+            await self.bridge.send_text(
+                event.chat_id,
+                "未获取到被引用图片的本地文件（可能是机器人启动前的历史图片或图片未下载成功），请重新发送该图片后再引用记录。",
+                source=source,
+            )
+            return {"handled": True, "command": "record", "status": "image_missing"}
 
         # Pure text quote
         content = (quoted["text"] or "").strip()

@@ -1,4 +1,4 @@
-"""Quote card & help card renderer with adaptive width, fallback initials, animated GIF/WebP support, and single-concurrency lock."""
+"""Quote card & help card renderer with clean minimalist chat-bubble styling, animated GIF/WebP support, and single-concurrency lock."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageSequence
 
 from bot_core.config import ConfigManager
 from bot_core.models import RecordModel
@@ -17,24 +17,22 @@ from bot_core.services.media_store import MediaStore
 
 logger = logging.getLogger(__name__)
 
-# Ceramic Teal warm-tinted palette (zero #000, zero cold gray)
-BG_BASE = (247, 250, 249, 255)
-BG_PAPER = (255, 255, 255, 255)
-BG_SECTION = (234, 243, 242, 255)
-BORDER_CERAMIC = (165, 213, 220, 255)
-INK_DEEP = (31, 58, 64, 255)
-INK_BODY = (53, 83, 89, 255)
-INK_MUTED = (107, 135, 141, 255)
-BRAND = (0, 170, 187, 255)
-WARM_ACCENT = (217, 130, 43, 255)
+# Minimalist native desktop chat palette for quote cards (independent of Web Admin Ceramic UI)
+CHAT_BG = (242, 242, 242, 255)
+BUBBLE_BG = (255, 255, 255, 255)
+BUBBLE_BORDER = (232, 232, 232, 255)
+TEXT_PRIMARY = (26, 26, 26, 255)
+TEXT_META = (112, 112, 112, 255)
+HELP_ACCENT = (54, 118, 168, 255)
+HELP_CHIP_BG = (235, 242, 248, 255)
 
 AVATAR_PALETTE = [
-    (0, 170, 187),
-    (217, 130, 43),
-    (53, 167, 124),
-    (94, 129, 172),
-    (230, 80, 128),
-    (131, 108, 169),
+    (74, 144, 226),
+    (80, 178, 138),
+    (224, 136, 68),
+    (168, 110, 196),
+    (218, 98, 126),
+    (96, 132, 168),
 ]
 
 CANDIDATE_FONTS = [
@@ -55,7 +53,7 @@ CANDIDATE_FONTS = [
 
 
 class CardRenderer:
-    """Renders quote cards (text / static image / animated GIF-WebP) and /help cards under a single-concurrency lock."""
+    """Renders minimalist chat-bubble quote cards (text / image / animated GIF) and /help cards under a single-concurrency lock."""
 
     def __init__(
         self,
@@ -94,12 +92,21 @@ class CardRenderer:
                 return datetime.fromtimestamp(sec).strftime("%Y-%m-%d %H:%M")
             except (OSError, ValueError):
                 pass
-        return fallback
+        if fallback:
+            return fallback[:16]
+        return ""
+
+    def _format_display_account(self, raw_account: str) -> str:
+        """Apply configured identity.rules stem extraction without adding any '@' symbol."""
+        raw = (raw_account or "").strip()
+        if not raw:
+            return ""
+        stem = self.identity.normalize_stem(raw)
+        return stem or self.identity.resolve_canonical(raw) or raw
 
     def _make_rounded_avatar(self, account: str, sender_name: str, size: int) -> Image.Image:
         img = self.identity.load_avatar_image(account, size=size)
         if img is None:
-            # Fallback geometric initial-letter avatar
             seed = int(hashlib.md5((account or sender_name or "user").encode()).hexdigest()[:8], 16)
             color = AVATAR_PALETTE[seed % len(AVATAR_PALETTE)]
             img = Image.new("RGBA", (size, size), (*color, 255))
@@ -110,10 +117,10 @@ class CardRenderer:
             tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
             draw.text(((size - tw) / 2, (size - th) / 2 - bbox[1]), initial, fill=(255, 255, 255, 255), font=font)
 
-        # Rounded-square mask
+        # Clean square-rounded avatar like desktop chat apps
         mask = Image.new("L", (size, size), 0)
         mdraw = ImageDraw.Draw(mask)
-        radius = max(10, int(size * 0.22))
+        radius = max(8, int(size * 0.16))
         mdraw.rounded_rectangle((0, 0, size - 1, size - 1), radius=radius, fill=255)
         out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         out.paste(img, (0, 0), mask)
@@ -150,173 +157,197 @@ class CardRenderer:
         *,
         original_image: bool = False,
     ) -> Path:
-        """Render a quote card (pure text, static image, or animated GIF/WebP) under single-concurrency lock."""
+        """Render a clean chat-bubble quote card under single-concurrency lock."""
         async with self._render_lock:
             return await asyncio.to_thread(self._render_quote_card_sync, record, original_image)
 
     def _render_quote_card_sync(self, record: RecordModel, original_image: bool = False) -> Path:
         cfg = self.config_mgr.config.card_renderer
-        avatar_size = cfg.avatar_size
-        pad = 28
-        gap = 18
-        bubble_pad_x = 22
-        bubble_pad_y = 18
+        avatar_size = min(64, max(48, cfg.avatar_size))
+        pad_x = 18
+        pad_y = 16
+        gap = 14
+        bubble_pad_x = 18
+        bubble_pad_y = 14
 
-        font_name = self._load_font(22)
-        font_meta = self._load_font(15)
+        font_header = self._load_font(16)
         font_body = self._load_font(22)
-        font_badge = self._load_font(14)
 
         display_name = record.sender_name or self.identity.get_display_name(record.sender) or record.sender or "匿名成员"
-        norm_acct = self.identity.resolve_canonical(record.sender) or record.sender
+        display_acct = self._format_display_account(record.sender)
         time_str = self._format_sent_at(record.sent_at, record.created_at)
-        meta_line = f"@{norm_acct}  ·  {time_str}" if norm_acct else time_str
-        seq_label = f"#{record.seq}" if record.seq > 0 else "合集"
+
+        # Single clean header line: "姓名 账号 YYYY-MM-DD HH:MM"
+        header_parts = [p for p in (display_name, display_acct, time_str) if p]
+        header_line = " ".join(header_parts)
 
         probe_img = Image.new("RGBA", (10, 10))
         probe_draw = ImageDraw.Draw(probe_img)
+        h_bbox = probe_draw.textbbox((0, 0), header_line, font=font_header)
+        header_w = h_bbox[2] - h_bbox[0]
+        header_h = max(22, (h_bbox[3] - h_bbox[1]) + 4)
 
-        name_w = probe_draw.textbbox((0, 0), display_name, font=font_name)[2]
-        meta_w = probe_draw.textbbox((0, 0), meta_line, font=font_meta)[2]
-        badge_w = probe_draw.textbbox((0, 0), seq_label, font=font_badge)[2] + 24
+        max_content_w = max(260, cfg.max_width - pad_x * 2 - avatar_size - gap - bubble_pad_x * 2)
 
-        max_content_w = cfg.max_width - pad * 2 - avatar_size - gap - bubble_pad_x * 2
-        min_content_w = cfg.min_width - pad * 2 - avatar_size - gap - bubble_pad_x * 2
+        # Resolve embedded image whenever kind=='image' OR file_path is non-empty
+        embedded_path = None
+        if record.kind == "image" or record.file_path:
+            embedded_path = self.media_store.resolve_path(record.file_path)
+            if embedded_path is None and record.kind == "image":
+                logger.warning("Quote card #%s image file not found: %r", record.seq, record.file_path)
 
-        embedded_path = self.media_store.resolve_path(record.file_path) if record.kind == "image" else None
         embedded_img: Image.Image | None = None
         is_animated = False
         frames: list[Image.Image] = []
         durations: list[int] = []
 
         if embedded_path and embedded_path.exists():
-            raw_img = Image.open(embedded_path)
-            is_animated = getattr(raw_img, "is_animated", False) and getattr(raw_img, "n_frames", 1) > 1
-            if is_animated:
-                max_frames = max(2, cfg.max_animated_frames)
-                raw_frames = list(ImageSequence.Iterator(raw_img))
-                step = max(1, len(raw_frames) // max_frames)
-                for idx in range(0, len(raw_frames), step):
-                    fr = raw_frames[idx].convert("RGBA")
-                    dur = int(fr.info.get("duration") or raw_img.info.get("duration") or 80) * step
-                    frames.append(fr)
-                    durations.append(max(30, dur))
-                embedded_img = frames[0]
-            else:
-                embedded_img = ImageOps.exif_transpose(raw_img.convert("RGBA"))
-            raw_img.close()
+            try:
+                raw_img = Image.open(embedded_path)
+                is_animated = getattr(raw_img, "is_animated", False) and getattr(raw_img, "n_frames", 1) > 1
+                if is_animated:
+                    n_frames = getattr(raw_img, "n_frames", 1)
+                    max_frames = max(2, cfg.max_animated_frames)
+                    step = max(1, n_frames // max_frames)
+                    for idx in range(0, n_frames, step):
+                        raw_img.seek(idx)
+                        fr = raw_img.convert("RGBA").copy()
+                        dur = int(raw_img.info.get("duration") or 80) * step
+                        frames.append(fr)
+                        durations.append(max(30, dur))
+                    embedded_img = frames[0]
+                else:
+                    embedded_img = ImageOps.exif_transpose(raw_img.convert("RGBA"))
+                raw_img.close()
+            except Exception:
+                logger.exception("Failed to open image for quote card #%s: %s", record.seq, embedded_path)
+                embedded_img = None
 
-        # Compute adaptive width & bubble content dimensions
         text_lines: list[str] = []
-        line_h = 32
+        line_h = 31
         img_target_w = 0
         img_target_h = 0
 
         if embedded_img is not None:
             ew, eh = embedded_img.size
-            max_img_w = max_content_w if not original_image else min(960, max(max_content_w, ew))
-            max_img_h = 620 if not original_image else 960
+            max_img_w = max(80, cfg.image_max_width) if not original_image else min(960, max(cfg.image_max_width, ew))
+            max_img_h = max(80, cfg.image_max_height) if not original_image else min(960, max(cfg.image_max_height, eh))
             scale = min(1.0, max_img_w / max(1, ew), max_img_h / max(1, eh))
             img_target_w = max(1, int(ew * scale))
             img_target_h = max(1, int(eh * scale))
-            bubble_inner_w = max(min_content_w, img_target_w)
-            bubble_inner_h = img_target_h
+            bubble_w = img_target_w + 12
+            bubble_h = img_target_h + 12
         else:
             content_text = record.content or "(空内容)"
             text_lines = self._wrap_text(probe_draw, content_text, font_body, max_content_w)
             widest_line = max(
                 (probe_draw.textbbox((0, 0), ln, font=font_body)[2] for ln in text_lines),
-                default=120,
+                default=80,
             )
-            bubble_inner_w = max(min_content_w, min(max_content_w, widest_line + 10))
-            bubble_inner_h = max(line_h, len(text_lines) * line_h)
+            bubble_w = min(max_content_w + bubble_pad_x * 2, widest_line + bubble_pad_x * 2 + 4)
+            bubble_h = max(line_h, len(text_lines) * line_h) + bubble_pad_y * 2
 
-        header_needed_w = max(name_w + badge_w + 16, meta_w)
-        right_col_w = max(header_needed_w, bubble_inner_w + bubble_pad_x * 2)
-        canvas_w = pad * 2 + avatar_size + gap + right_col_w
-        header_h = 56
-        bubble_h = bubble_inner_h + bubble_pad_y * 2
-        canvas_h = pad * 2 + max(avatar_size, header_h + 10 + bubble_h)
+        right_col_w = max(header_w + 8, bubble_w)
+        canvas_w = pad_x * 2 + avatar_size + gap + right_col_w
+        header_gap = 8
+        canvas_h = pad_y * 2 + max(avatar_size, header_h + header_gap + bubble_h)
 
         def _build_base_canvas() -> Image.Image:
-            canvas = Image.new("RGBA", (canvas_w, canvas_h), BG_BASE)
+            canvas = Image.new("RGBA", (canvas_w, canvas_h), CHAT_BG)
             draw = ImageDraw.Draw(canvas)
 
-            # Outer Ceramic container border
-            draw.rounded_rectangle(
-                (10, 10, canvas_w - 11, canvas_h - 11),
-                radius=24,
-                fill=BG_PAPER,
-                outline=BORDER_CERAMIC,
-                width=3,
-            )
-
-            # Avatar
+            # Avatar on top-left
             avatar = self._make_rounded_avatar(record.sender, display_name, avatar_size)
-            canvas.paste(avatar, (pad, pad), avatar)
+            canvas.paste(avatar, (pad_x, pad_y), avatar)
 
-            # Header text
-            rx = pad + avatar_size + gap
-            draw.text((rx, pad + 2), display_name, fill=INK_DEEP, font=font_name)
+            # Single-line metadata header: "Name Account YYYY-MM-DD HH:MM"
+            rx = pad_x + avatar_size + gap
+            draw.text((rx, pad_y), header_line, fill=TEXT_META, font=font_header)
 
-            # Seq badge chip
-            bx1 = canvas_w - pad - badge_w
-            by1 = pad + 2
-            bx2 = canvas_w - pad
-            by2 = by1 + 26
-            draw.rounded_rectangle((bx1, by1, bx2, by2), radius=10, fill=BG_SECTION, outline=BORDER_CERAMIC, width=2)
-            bt_w = draw.textbbox((0, 0), seq_label, font=font_badge)[2]
-            draw.text((bx1 + (badge_w - bt_w) / 2, by1 + 4), seq_label, fill=BRAND, font=font_badge)
-
-            draw.text((rx, pad + 32), meta_line, fill=INK_MUTED, font=font_meta)
-
-            # Speech bubble
+            # Clean white chat bubble
             bub_x1 = rx
-            bub_y1 = pad + header_h + 8
-            bub_x2 = rx + bubble_inner_w + bubble_pad_x * 2
+            bub_y1 = pad_y + header_h + header_gap
+            bub_x2 = rx + bubble_w
             bub_y2 = bub_y1 + bubble_h
             draw.rounded_rectangle(
                 (bub_x1, bub_y1, bub_x2, bub_y2),
-                radius=18,
-                fill=BG_SECTION,
-                outline=BORDER_CERAMIC,
-                width=2,
+                radius=8,
+                fill=BUBBLE_BG,
+                outline=BUBBLE_BORDER,
+                width=1,
             )
 
             if embedded_img is None:
                 ty = bub_y1 + bubble_pad_y
                 for ln in text_lines:
-                    draw.text((bub_x1 + bubble_pad_x, ty), ln, fill=INK_BODY, font=font_body)
+                    draw.text((bub_x1 + bubble_pad_x, ty), ln, fill=TEXT_PRIMARY, font=font_body)
                     ty += line_h
 
             return canvas
 
         base_canvas = _build_base_canvas()
-        rx = pad + avatar_size + gap
-        img_x = rx + bubble_pad_x
-        img_y = pad + header_h + 8 + bubble_pad_y
+        rx = pad_x + avatar_size + gap
+        img_x = rx + 6
+        img_y = pad_y + header_h + header_gap + 6
+
+        def _resize_crisp(src: Image.Image, tw: int, th: int) -> Image.Image:
+            resized = src.resize((tw, th), Image.Resampling.LANCZOS)
+            # When downscaling significantly, apply subtle edge-aware UnsharpMask so text stays crisp at 200-250px
+            if tw < src.width or th < src.height:
+                ratio = max(src.width / max(1, tw), src.height / max(1, th))
+                pct = 90 if ratio < 1.8 else 125
+                rgb = resized.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.8, percent=pct, threshold=2))
+                if resized.mode == "RGBA":
+                    out_rgba = rgb.convert("RGBA")
+                    out_rgba.putalpha(resized.getchannel("A"))
+                    return out_rgba
+                return rgb.convert("RGBA")
+            return resized
 
         if is_animated and frames:
-            out_frames: list[Image.Image] = []
+            comp_frames: list[Image.Image] = []
             for fr in frames:
-                scaled = fr.resize((img_target_w, img_target_h), Image.Resampling.LANCZOS)
+                scaled = _resize_crisp(fr, img_target_w, img_target_h)
                 comp = base_canvas.copy()
                 comp.paste(scaled, (img_x, img_y), scaled)
-                out_frames.append(comp.convert("P", palette=Image.Palette.ADAPTIVE))
+                comp_frames.append(comp.convert("RGB"))
+
+            if cfg.animated_format == "webp":
+                # 24-bit TrueColor animated WebP: zero 256-color palette banding
+                out_path = self.media_store.make_temp_output_path("card_anim", ".webp")
+                comp_frames[0].save(
+                    out_path,
+                    format="WEBP",
+                    save_all=True,
+                    append_images=comp_frames[1:],
+                    duration=durations,
+                    loop=0,
+                    quality=88,
+                    method=4,
+                )
+                return out_path
+
+            # High-fidelity GIF: per-frame Octree 256-color quantization with Floyd-Steinberg dithering
+            # preserves vivid colors instead of muddy single-palette median-cut discoloration
+            gif_frames = [
+                f.quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.FLOYDSTEINBERG)
+                for f in comp_frames
+            ]
             out_path = self.media_store.make_temp_output_path("card_anim", ".gif")
-            out_frames[0].save(
+            gif_frames[0].save(
                 out_path,
                 format="GIF",
                 save_all=True,
-                append_images=out_frames[1:],
+                append_images=gif_frames[1:],
                 duration=durations,
                 loop=0,
+                disposal=2,
                 optimize=False,
             )
             return out_path
 
         if embedded_img is not None:
-            scaled = embedded_img.resize((img_target_w, img_target_h), Image.Resampling.LANCZOS)
+            scaled = _resize_crisp(embedded_img, img_target_w, img_target_h)
             base_canvas.paste(scaled, (img_x, img_y), scaled)
 
         out_path = self.media_store.make_temp_output_path("card", ".png")
@@ -345,26 +376,26 @@ class CardRenderer:
             ("额度/管理", f"{prefix}查额度  |  {prefix}删除 <序号>（管理员）"),
         ]
 
-        w = 780
-        row_h = 46
-        h = 128 + len(rows) * row_h + 26
-        canvas = Image.new("RGBA", (w, h), BG_BASE)
+        w = 760
+        row_h = 44
+        h = 112 + len(rows) * row_h + 24
+        canvas = Image.new("RGBA", (w, h), CHAT_BG)
         draw = ImageDraw.Draw(canvas)
 
-        draw.rounded_rectangle((12, 12, w - 13, h - 13), radius=28, fill=BG_PAPER, outline=BORDER_CERAMIC, width=3)
+        draw.rounded_rectangle((12, 12, w - 13, h - 13), radius=12, fill=BUBBLE_BG, outline=BUBBLE_BORDER, width=1)
 
-        font_title = self._load_font(26)
-        font_key = self._load_font(18)
-        font_desc = self._load_font(17)
+        font_title = self._load_font(24)
+        font_key = self._load_font(17)
+        font_desc = self._load_font(16)
 
-        draw.text((34, 34), "Record-and-meme-Bot 指令速查", fill=INK_DEEP, font=font_title)
-        draw.line((34, 82, w - 34, 82), fill=BORDER_CERAMIC, width=2)
+        draw.text((30, 28), "指令速查", fill=TEXT_PRIMARY, font=font_title)
+        draw.line((30, 72, w - 30, 72), fill=BUBBLE_BORDER, width=1)
 
-        y = 100
+        y = 90
         for label, desc in rows:
-            draw.rounded_rectangle((34, y, 168, y + 34), radius=12, fill=BG_SECTION, outline=BORDER_CERAMIC, width=2)
-            draw.text((46, y + 6), label, fill=BRAND, font=font_key)
-            draw.text((186, y + 7), desc, fill=INK_BODY, font=font_desc)
+            draw.rounded_rectangle((30, y, 158, y + 32), radius=6, fill=HELP_CHIP_BG)
+            draw.text((42, y + 5), label, fill=HELP_ACCENT, font=font_key)
+            draw.text((174, y + 6), desc, fill=TEXT_PRIMARY, font=font_desc)
             y += row_h
 
         out_path = self.media_store.make_temp_output_path("help", ".png")

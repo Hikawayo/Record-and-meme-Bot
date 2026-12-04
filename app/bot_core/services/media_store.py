@@ -198,6 +198,13 @@ class MediaStore:
                 if candidate.exists():
                     return candidate
 
+        # 4. Basename fallback inside data/images/ and data/coll_uploads/ for bare filenames or legacy dirs
+        basename = parts[-1]
+        for sub in ("images", "coll_uploads"):
+            candidate = self.data_dir / sub / basename
+            if candidate.exists() and candidate.is_file():
+                return candidate
+
         return None
 
     def to_portable_rel_path(self, path: Path) -> str:
