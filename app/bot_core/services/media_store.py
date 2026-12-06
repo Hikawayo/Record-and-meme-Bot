@@ -670,33 +670,70 @@ class MediaStore:
                 ratio = max(orig_w / tw, orig_h / th)
                 pct = 85 if ratio < 1.8 else 120
 
+                def _has_alpha(im: Image.Image) -> bool:
+                    if im.mode not in ("RGBA", "LA", "PA"):
+                        return False
+                    lo, _ = im.getchannel("A").getextrema()
+                    return lo < 255
+
                 def _scale_frame(src: Image.Image) -> Image.Image:
-                    resized = src.convert("RGBA").resize((tw, th), Image.Resampling.LANCZOS)
-                    rgb = resized.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.8, percent=pct, threshold=2))
-                    out_rgba = rgb.convert("RGBA")
-                    out_rgba.putalpha(resized.getchannel("A"))
-                    return out_rgba
+                    rgba = src.convert("RGBA")
+                    resized = rgba.resize((tw, th), Image.Resampling.LANCZOS)
+                    if _has_alpha(resized):
+                        # Keep clean RGBA without RGB-only UnsharpMask to avoid dark edge halos on transparent stickers
+                        return resized
+                    return resized.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.8, percent=pct, threshold=2))
+
+                def _quantize_gif_frame(fr: Image.Image, transparent: bool) -> Image.Image:
+                    if not transparent:
+                        return fr.convert("RGB").quantize(
+                            colors=256,
+                            method=Image.Quantize.FASTOCTREE,
+                            dither=Image.Dither.FLOYDSTEINBERG,
+                        )
+                    rgba = fr.convert("RGBA")
+                    alpha = rgba.getchannel("A")
+                    # Composite semi-transparent anti-aliased edges onto white so there is never a black fringe
+                    white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    composited = Image.alpha_composite(white_bg, rgba).convert("RGB")
+                    p_frame = composited.quantize(
+                        colors=255,
+                        method=Image.Quantize.FASTOCTREE,
+                        dither=Image.Dither.FLOYDSTEINBERG,
+                    )
+                    pal = list(p_frame.getpalette() or [])
+                    if len(pal) < 768:
+                        pal.extend([0] * (768 - len(pal)))
+                    # Set reserved index 255 to white as a safe fallback for viewers ignoring GIF transparency
+                    pal[255 * 3 : 255 * 3 + 3] = [255, 255, 255]
+                    p_frame.putpalette(pal)
+                    trans_mask = alpha.point(lambda a: 255 if a < 128 else 0)
+                    p_frame.paste(255, mask=trans_mask)
+                    p_frame.info["transparency"] = 255
+                    return p_frame
 
                 if is_anim:
                     n_frames = getattr(img, "n_frames", 1)
                     max_frames = max(2, card_cfg.max_animated_frames)
                     step = max(1, n_frames // max_frames)
-                    comp_frames: list[Image.Image] = []
+                    scaled_frames: list[Image.Image] = []
                     durations: list[int] = []
                     for idx in range(0, n_frames, step):
                         img.seek(idx)
-                        fr = _scale_frame(img.copy())
-                        comp_frames.append(fr.convert("RGB"))
+                        scaled_frames.append(_scale_frame(img.copy()))
                         dur = int(img.info.get("duration") or 80) * step
                         durations.append(max(30, dur))
 
+                    any_alpha = any(_has_alpha(fr) for fr in scaled_frames)
+
                     if card_cfg.animated_format == "webp":
                         out = self.make_temp_output_path("out_anim", ".webp")
-                        comp_frames[0].save(
+                        webp_frames = [fr.convert("RGBA") if any_alpha else fr.convert("RGB") for fr in scaled_frames]
+                        webp_frames[0].save(
                             out,
                             format="WEBP",
                             save_all=True,
-                            append_images=comp_frames[1:],
+                            append_images=webp_frames[1:],
                             duration=durations,
                             loop=0,
                             quality=88,
@@ -704,26 +741,28 @@ class MediaStore:
                         )
                         return out
 
-                    gif_frames = [
-                        f.quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.FLOYDSTEINBERG)
-                        for f in comp_frames
-                    ]
+                    gif_frames = [_quantize_gif_frame(fr, any_alpha) for fr in scaled_frames]
                     out = self.make_temp_output_path("out_anim", ".gif")
-                    gif_frames[0].save(
-                        out,
-                        format="GIF",
-                        save_all=True,
-                        append_images=gif_frames[1:],
-                        duration=durations,
-                        loop=0,
-                        disposal=2,
-                        optimize=False,
-                    )
+                    save_kwargs: dict[str, Any] = {
+                        "format": "GIF",
+                        "save_all": True,
+                        "append_images": gif_frames[1:],
+                        "duration": durations,
+                        "loop": 0,
+                        "disposal": 2,
+                        "optimize": False,
+                    }
+                    if any_alpha:
+                        save_kwargs["transparency"] = 255
+                    gif_frames[0].save(out, **save_kwargs)
                     return out
 
                 scaled = _scale_frame(frame0)
                 out = self.make_temp_output_path("out_fit", ".png")
-                scaled.convert("RGB").save(out, format="PNG")
+                if _has_alpha(scaled):
+                    scaled.save(out, format="PNG")
+                else:
+                    scaled.convert("RGB").save(out, format="PNG")
                 return out
         except Exception:
             logger.exception("fit_outbound_image failed for %s; falling back to original", path)

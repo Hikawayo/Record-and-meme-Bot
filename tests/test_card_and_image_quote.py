@@ -228,3 +228,62 @@ def test_loopback_auto_admin_vs_lan_guest(isolated_runtime):
     assert auth.is_admin(req_proxied) is False
 
 
+def test_outbound_compression_preserves_alpha_transparency_for_png_and_gif(isolated_runtime, tmp_path):
+    """Transparent circular PNGs and animated GIFs must stay transparent (never black background) after outbound compression."""
+    from PIL import Image, ImageDraw
+
+    rt = isolated_runtime
+    rt.config_mgr.config.media.outbound_max_width = 200
+    rt.config_mgr.config.media.outbound_max_height = 200
+
+    # 1. Static transparent circular PNG (400x400)
+    png_path = tmp_path / "circle_static.png"
+    img = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+    ImageDraw.Draw(img).ellipse((40, 40, 360, 360), fill=(255, 100, 80, 255))
+    img.save(png_path, format="PNG")
+
+    out_png = rt.media_store.fit_outbound_image(png_path)
+    with Image.open(out_png) as res:
+        assert res.width == 200 and res.height == 200
+        rgba = res.convert("RGBA")
+        # Corner must remain fully transparent, center must remain opaque coral
+        assert rgba.getpixel((0, 0))[3] == 0
+        assert rgba.getpixel((100, 100))[3] == 255
+
+    # 2. Animated transparent circular GIF (400x400, 3 frames)
+    gif_path = tmp_path / "circle_anim.gif"
+    gif_frames = []
+    for color in ((255, 80, 80, 255), (80, 220, 120, 255), (80, 140, 255, 255)):
+        fr = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+        ImageDraw.Draw(fr).ellipse((40, 40, 360, 360), fill=color)
+        p = fr.quantize(colors=255, method=Image.Quantize.FASTOCTREE)
+        mask = fr.getchannel("A").point(lambda a: 255 if a < 128 else 0)
+        p.paste(255, mask=mask)
+        p.info["transparency"] = 255
+        gif_frames.append(p)
+    gif_frames[0].save(
+        gif_path,
+        format="GIF",
+        save_all=True,
+        append_images=gif_frames[1:],
+        duration=80,
+        loop=0,
+        transparency=255,
+        disposal=2,
+    )
+
+    out_gif = rt.media_store.fit_outbound_image(gif_path)
+    with Image.open(out_gif) as res:
+        assert getattr(res, "n_frames", 1) == 3
+        assert res.width == 200 and res.height == 200
+        for idx in range(3):
+            res.seek(idx)
+            rgba = res.convert("RGBA")
+            # Corner outside circle MUST be transparent (alpha == 0), never opaque black
+            assert rgba.getpixel((0, 0))[3] == 0
+            # Center inside circle MUST be opaque
+            assert rgba.getpixel((100, 100))[3] == 255
+            # Palette entry at transparency index 255 MUST be white fallback (never black)
+            if res.mode == "P":
+                pal = res.getpalette()
+                assert pal is not None and pal[255 * 3 : 255 * 3 + 3] == [255, 255, 255]
