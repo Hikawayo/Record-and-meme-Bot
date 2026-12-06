@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import math
@@ -12,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from PIL import Image, ImageFilter, ImageOps
@@ -336,7 +337,7 @@ class MediaStore:
             filename_hint=filename_hint,
         )
         try:
-            info = self.inspect_file(tmp_path)
+            info = await self.inspect_file_async(tmp_path)
             cfg = self.config_mgr.config.media
 
             # 1. Exact SHA-256 duplicate
@@ -530,7 +531,7 @@ class MediaStore:
             filename_hint=filename_hint,
         )
         try:
-            info = self.inspect_file(tmp_path)
+            info = await self.inspect_file_async(tmp_path)
             target_dir = self.coll_uploads_dir / str(coll_id)
             target_dir.mkdir(parents=True, exist_ok=True)
             final_path = target_dir / f"coll_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}{info.ext}"
@@ -768,6 +769,18 @@ class MediaStore:
             logger.exception("fit_outbound_image failed for %s; falling back to original", path)
             return path.resolve()
 
+    async def inspect_file_async(self, path: Path) -> ImageInspection:
+        return await asyncio.to_thread(self.inspect_file, path)
+
+    async def get_thumbnail_path_async(self, stored_path: str) -> Path | None:
+        return await asyncio.to_thread(self.get_thumbnail_path, stored_path)
+
+    async def fit_outbound_image_async(self, source_path: Path | str, *, exempt: bool = False) -> Path:
+        return await asyncio.to_thread(self.fit_outbound_image, source_path, exempt=exempt)
+
+    async def backfill_missing_hashes_async(self) -> dict[str, int]:
+        return await asyncio.to_thread(self.backfill_missing_hashes)
+
     def ensure_sendable_image(self, stored_path: str, *, original: bool = False, exempt: bool = False) -> Path | None:
         """Resolve local absolute path for Bridge send_image and optionally apply outbound compression."""
         resolved = self.resolve_path(stored_path)
@@ -776,3 +789,125 @@ class MediaStore:
         if original or exempt:
             return resolved.resolve()
         return self.fit_outbound_image(resolved, exempt=False)
+
+    async def ensure_sendable_image_async(
+        self, stored_path: str, *, original: bool = False, exempt: bool = False
+    ) -> Path | None:
+        return await asyncio.to_thread(self.ensure_sendable_image, stored_path, original=original, exempt=exempt)
+
+    def audit_storage(self) -> dict[str, Any]:
+        """Inspect orphan media files, thumbnail cache footprint, suspected pHash duplicates, and DB backups."""
+        referenced_resolved: set[Path] = set()
+        for raw_fp in self.repo.list_referenced_file_paths():
+            p = self.resolve_path(raw_fp)
+            if p is not None:
+                referenced_resolved.add(p.resolve())
+
+        orphans: list[dict[str, Any]] = []
+        orphan_bytes = 0
+        for root_dir in (self.images_dir, self.coll_uploads_dir):
+            if not root_dir.exists():
+                continue
+            for p in root_dir.rglob("*"):
+                if not p.is_file() or p.name.startswith("."):
+                    continue
+                res = p.resolve()
+                if res not in referenced_resolved:
+                    sz = res.stat().st_size
+                    orphan_bytes += sz
+                    orphans.append({"path": self.to_portable_rel_path(res), "size": sz})
+
+        thumb_count = 0
+        thumb_bytes = 0
+        if self.thumb_dir.exists():
+            for p in self.thumb_dir.iterdir():
+                if p.is_file():
+                    thumb_count += 1
+                    thumb_bytes += p.stat().st_size
+
+        cfg = self.config_mgr.config.media
+        hashes = self.repo.list_all_image_hashes()
+        suspected_dups: list[dict[str, Any]] = []
+        n = len(hashes)
+        for i in range(n):
+            if len(suspected_dups) >= 50:
+                break
+            a = hashes[i]
+            for j in range(i + 1, n):
+                b = hashes[j]
+                p_dist = hamming_distance(a.phash, b.phash)
+                d_dist = hamming_distance(a.dhash, b.dhash)
+                if p_dist <= cfg.phash_similar_threshold or d_dist <= cfg.dhash_similar_threshold:
+                    suspected_dups.append(
+                        {
+                            "seq_a": a.seq,
+                            "seq_b": b.seq,
+                            "phash_dist": p_dist,
+                            "dhash_dist": d_dist,
+                            "file_a": a.file_path,
+                            "file_b": b.file_path,
+                        }
+                    )
+                    if len(suspected_dups) >= 50:
+                        break
+
+        db_backups: list[dict[str, Any]] = []
+        if self.db.backup_dir.exists():
+            for p in sorted(self.db.backup_dir.glob("bot_*.db"), key=lambda x: x.stat().st_mtime, reverse=True):
+                st = p.stat()
+                db_backups.append({"filename": p.name, "size": st.st_size, "mtime": int(st.st_mtime)})
+
+        return {
+            "orphan_count": len(orphans),
+            "orphan_bytes": orphan_bytes,
+            "orphans": orphans[:100],
+            "thumbnail_count": thumb_count,
+            "thumbnail_bytes": thumb_bytes,
+            "suspected_duplicates_count": len(suspected_dups),
+            "suspected_duplicates": suspected_dups,
+            "db_backups": db_backups,
+        }
+
+    async def audit_storage_async(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self.audit_storage)
+
+    def cleanup_storage(self, *, clean_orphans: bool = False, clean_thumbnails: bool = False) -> dict[str, int]:
+        """Remove unreferenced orphan media files and/or cached thumbnails."""
+        removed_orphans = 0
+        removed_thumbs = 0
+        freed_bytes = 0
+        if clean_orphans:
+            audit = self.audit_storage()
+            for item in audit["orphans"]:
+                p = self.resolve_path(item["path"])
+                if p and p.exists():
+                    try:
+                        p.resolve().relative_to(self.data_dir.resolve())
+                        sz = p.stat().st_size
+                        p.unlink(missing_ok=True)
+                        removed_orphans += 1
+                        freed_bytes += sz
+                    except Exception:
+                        continue
+        if clean_thumbnails and self.thumb_dir.exists():
+            for p in self.thumb_dir.iterdir():
+                if p.is_file():
+                    try:
+                        sz = p.stat().st_size
+                        p.unlink(missing_ok=True)
+                        removed_thumbs += 1
+                        freed_bytes += sz
+                    except OSError:
+                        continue
+        return {
+            "removed_orphans": removed_orphans,
+            "removed_thumbnails": removed_thumbs,
+            "freed_bytes": freed_bytes,
+        }
+
+    async def cleanup_storage_async(
+        self, *, clean_orphans: bool = False, clean_thumbnails: bool = False
+    ) -> dict[str, int]:
+        return await asyncio.to_thread(
+            self.cleanup_storage, clean_orphans=clean_orphans, clean_thumbnails=clean_thumbnails
+        )

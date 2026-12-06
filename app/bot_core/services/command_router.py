@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import OrderedDict
+from datetime import date
 from typing import Any
 
 from bot_core.config import ConfigManager
@@ -103,6 +104,8 @@ class CommandRouter:
         if event.reply_to is not None:
             record_match = self._match_record_synonym(raw_text)
             if record_match is not None:
+                if source != "simulator" and not self.governance.check_group_cooldown(event.chat_id):
+                    return {"handled": False, "reason": "group_cooldown"}
                 pure_image = record_match
                 return await self._cmd_record(event, pure_image=pure_image, source=source)
 
@@ -114,6 +117,18 @@ class CommandRouter:
         cmd = parts[0]
         cmd_lower = cmd.lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
+
+        custom_aliases = {a.strip().lower() for a in self.config_mgr.config.commands.custom_pool_aliases if a.strip()}
+        known_builtin = (
+            cmd in ("添加合集", "查询", "删除", "随机", "今日一典", "排行榜", "查余额", "查额度", "查限额", "随机表情", "表情")
+            or cmd_lower in ("help", "帮助", "表情列表", "表情list")
+            or (cmd_lower in custom_aliases and not rest)
+        )
+        if not known_builtin and self.meme_service.match_template(cmd) is None:
+            return {"handled": False, "reason": "unmatched_direct_meme_silent"}
+
+        if source != "simulator" and not self.governance.check_group_cooldown(event.chat_id):
+            return {"handled": False, "reason": "group_cooldown"}
 
         # 2. /添加合集 <名称或账号> (requires reply_to)
         if cmd == "添加合集":
@@ -128,15 +143,17 @@ class CommandRouter:
             return await self._cmd_delete(event, rest, source=source)
 
         # 5. /随机图片, /随机照片, and configured custom_pool_aliases (HARD ISOLATION: custom pool ONLY)
-        custom_aliases = {a.strip().lower() for a in self.config_mgr.config.commands.custom_pool_aliases if a.strip()}
         if cmd_lower in custom_aliases and not rest:
             return await self._cmd_random_custom_pool(event, source=source)
 
-        # 6. /随机 or /随机 <合集名或账号>
+        # 6. /随机 or /随机 <合集名/账号/关键词> & /今日一典
         if cmd == "随机":
             if not rest:
                 return await self._cmd_random_quote_pool(event, source=source)
             return await self._cmd_random_collection(event, rest, source=source)
+
+        if cmd == "今日一典":
+            return await self._cmd_daily_quote(event, source=source)
 
         # 7. /排行榜 [条数]
         if cmd == "排行榜":
@@ -343,12 +360,14 @@ class CommandRouter:
     ) -> None:
         """Render and send a single image (never text+image spam to respect 6000ms pacing)."""
         if rec.kind == "image" and rec.no_card == 1 and not force_card:
-            img_path = self.media_store.ensure_sendable_image(rec.file_path, original=original)
+            img_path = await self.media_store.ensure_sendable_image_async(rec.file_path, original=original)
             if img_path and img_path.exists():
                 await self.bridge.send_image(chat_id, str(img_path), source=source, meta={"seq": rec.seq})
                 return
-        card_path = await self.card_renderer.render_quote_card(rec, original_image=original)
-        final_path = self.media_store.fit_outbound_image(card_path, exempt=original)
+        card_path = await self.card_renderer.render_quote_card(
+            rec, original_image=original, fit_outbound=not original
+        )
+        final_path = await self.media_store.fit_outbound_image_async(card_path, exempt=original)
         await self.bridge.send_image(chat_id, str(final_path), source=source, meta={"seq": rec.seq})
 
     async def _cmd_query(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
@@ -432,7 +451,7 @@ class CommandRouter:
                 await self._send_record_output(chat_id, rec, original=is_custom_exempt, source=source)
                 return
         if item.kind == "image" and item.file_path:
-            img_path = self.media_store.ensure_sendable_image(item.file_path, exempt=is_custom_exempt)
+            img_path = await self.media_store.ensure_sendable_image_async(item.file_path, exempt=is_custom_exempt)
             if img_path and img_path.exists():
                 await self.bridge.send_image(chat_id, str(img_path), source=source, meta={"coll_id": item.coll_id})
                 return
@@ -446,8 +465,8 @@ class CommandRouter:
             kind=item.kind,
             file_path=item.file_path,
         )
-        card = await self.card_renderer.render_quote_card(pseudo)
-        final_card = self.media_store.fit_outbound_image(card, exempt=is_custom_exempt)
+        card = await self.card_renderer.render_quote_card(pseudo, fit_outbound=not is_custom_exempt)
+        final_card = await self.media_store.fit_outbound_image_async(card, exempt=is_custom_exempt)
         await self.bridge.send_image(chat_id, str(final_card), source=source, meta={"coll_id": item.coll_id})
 
     async def _cmd_random_quote_pool(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
@@ -464,20 +483,47 @@ class CommandRouter:
         await self._send_collection_item_output(event.chat_id, obj, source=source)
         return {"handled": True, "command": "random_quote", "item_id": obj.id}
 
+    async def _cmd_daily_quote(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
+        """Deterministic daily quote per (date + group_id) from records pool."""
+        day_str = date.today().isoformat()
+        rec = self.repo.pick_daily_quote(event.chat_id or "global", day_str)
+        if not rec:
+            await self.bridge.send_text(event.chat_id, "语录池暂无内容。", source=source)
+            return {"handled": True, "command": "daily_quote", "status": "empty"}
+        await self._send_record_output(event.chat_id, rec, source=source)
+        return {"handled": True, "command": "daily_quote", "seq": rec.seq, "day": day_str}
+
     async def _cmd_random_collection(self, event: BridgeEvent, target: str, *, source: str) -> dict[str, Any]:
-        if not self.governance.is_group_allowed_for_collections(event.chat_id):
-            await self.bridge.send_text(event.chat_id, "当前群未开启合集功能。", source=source)
-            return {"handled": True, "command": "random_collection", "status": "forbidden"}
-        found = self.collection_service.random_from_collection(target)
-        if not found:
-            await self.bridge.send_text(event.chat_id, f"未找到合集「{target}」。", source=source)
-            return {"handled": True, "command": "random_collection", "status": "not_found"}
-        coll, item = found
-        if not item:
-            await self.bridge.send_text(event.chat_id, f"合集「{coll.display or coll.name}」暂无条目。", source=source)
-            return {"handled": True, "command": "random_collection", "status": "empty"}
-        await self._send_collection_item_output(event.chat_id, item, source=source)
-        return {"handled": True, "command": "random_collection", "coll_id": coll.id, "item_id": item.id}
+        clean_target = target.strip()
+        if self.governance.is_group_allowed_for_collections(event.chat_id):
+            found = self.collection_service.random_from_collection(clean_target)
+            if found:
+                coll, item = found
+                if not item:
+                    await self.bridge.send_text(
+                        event.chat_id, f"合集「{coll.display or coll.name}」暂无条目。", source=source
+                    )
+                    return {"handled": True, "command": "random_collection", "status": "empty"}
+                await self._send_collection_item_output(event.chat_id, item, source=source)
+                return {"handled": True, "command": "random_collection", "coll_id": coll.id, "item_id": item.id}
+
+        # Graceful fallback (strictly within records quote pool, never custom pool):
+        # 1) Known member equivalence group -> random record by member
+        if self.identity.is_known_account(clean_target):
+            members = self.identity.get_group_members(clean_target)
+            rec = self.repo.pick_random_record_for_accounts(members)
+            if rec:
+                await self._send_record_output(event.chat_id, rec, source=source)
+                return {"handled": True, "command": "random_member_fallback", "seq": rec.seq}
+
+        # 2) Keyword search across records
+        rec_kw = self.repo.pick_random_record_by_keyword(clean_target)
+        if rec_kw:
+            await self._send_record_output(event.chat_id, rec_kw, source=source)
+            return {"handled": True, "command": "random_keyword_fallback", "seq": rec_kw.seq}
+
+        await self.bridge.send_text(event.chat_id, f"未找到与「{clean_target}」匹配的合集或语录。", source=source)
+        return {"handled": True, "command": "random_collection", "status": "not_found"}
 
     async def _cmd_random_custom_pool(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
         """HARD ISOLATION: /随机图片 & custom_pool_aliases draw strictly from custom collections."""
@@ -505,9 +551,17 @@ class CommandRouter:
 
         quoted = self._resolve_quoted_payload(event)
         kind = "image" if (quoted["image_path"] or quoted["image_url"]) else "text"
-        if kind == "text" and not quoted["text"]:
-            await self.bridge.send_text(event.chat_id, "被引用消息无可收集内容。", source=source)
-            return {"handled": True, "command": "add_collection", "status": "empty"}
+        if kind == "text":
+            if quoted.get("is_image_placeholder"):
+                await self.bridge.send_text(
+                    event.chat_id,
+                    "未能获取到原图文件（仅检测到图片占位符），请等待原图加载完成后再收录。",
+                    source=source,
+                )
+                return {"handled": True, "command": "add_collection", "status": "image_placeholder_missing"}
+            if not (quoted["text"] or "").strip():
+                await self.bridge.send_text(event.chat_id, "被引用消息无可收集内容。", source=source)
+                return {"handled": True, "command": "add_collection", "status": "empty"}
         try:
             res = await self.collection_service.add_quoted_message_to_collection(
                 target=target,
@@ -515,6 +569,10 @@ class CommandRouter:
                 file_path=quoted["image_path"],
                 url=quoted["image_url"],
                 added_by=event.sender.user_id,
+                content=(quoted["text"] or "").strip() if kind == "text" else "",
+                sender=quoted["sender_id"],
+                sender_name=quoted["sender_name"],
+                sent_at=quoted["sent_at"],
             )
         except Exception as exc:
             await self.bridge.send_text(event.chat_id, f"添加合集失败：{exc}", source=source)
@@ -532,8 +590,12 @@ class CommandRouter:
     async def _cmd_leaderboard(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
         default_limit = self.config_mgr.config.commands.leaderboard_default_limit
         limit = default_limit
-        if rest.strip().isdigit():
-            limit = max(1, min(30, int(rest.strip())))
+        as_image = False
+        for tok in rest.split():
+            if tok in ("图片", "图", "image", "img"):
+                as_image = True
+            elif tok.isdigit():
+                limit = max(1, min(30, int(tok)))
 
         raw = self.repo.get_leaderboard_data(limit=limit)
 
@@ -574,8 +636,19 @@ class CommandRouter:
                 snippet = (r["content"][:16] + "…") if len(r["content"] or "") > 16 else (r["content"] or "[图片]")
                 lines.append(f"  #{r['seq']} {r['sender_name'] or r['sender']} · {snippet}（x{r['hit_count']}）")
 
+        if as_image:
+            card_path = await self.card_renderer.render_leaderboard_card(
+                title=f"语录排行榜 Top {limit}",
+                top_recorded=top_recorded,
+                top_recorders=top_recorders,
+                top_hits=raw["top_hits"][: min(5, limit)] if self.config_mgr.config.commands.leaderboard_show_hits else [],
+            )
+            final_card = await self.media_store.fit_outbound_image_async(card_path, exempt=False)
+            await self.bridge.send_image(event.chat_id, str(final_card), source=source, meta={"leaderboard": True})
+            return {"handled": True, "command": "leaderboard", "format": "image"}
+
         await self.bridge.send_text(event.chat_id, "\n".join(lines), source=source)
-        return {"handled": True, "command": "leaderboard"}
+        return {"handled": True, "command": "leaderboard", "format": "text"}
 
     async def _cmd_help(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
         card_path = await self.card_renderer.render_help_card()
@@ -609,8 +682,12 @@ class CommandRouter:
         *,
         source: str,
     ) -> dict[str, Any]:
-        quota = self.governance.get_meme_quota(event.sender.user_id)
-        if not quota.allowed:
+        tpl = self.meme_service.get_template(tpl_key)
+        if not tpl or not tpl.enabled:
+            return {"handled": False, "reason": "meme_unavailable"}
+
+        quota, quota_token = self.governance.reserve_meme_quota(event.sender.user_id)
+        if quota_token is None:
             await self.governance.send_quota_warning_with_auto_recall(
                 event.chat_id,
                 event.sender.user_id,
@@ -619,12 +696,21 @@ class CommandRouter:
             )
             return {"handled": True, "command": "meme", "status": "quota_exceeded"}
 
-        tpl = self.meme_service.get_template(tpl_key)
-        if not tpl or not tpl.enabled:
-            return {"handled": False, "reason": "meme_unavailable"}
+        # Optional quote linkage: e.g. /举牌 #42 or /入典 #42 injects record sender avatar + text/image
+        linked_record: RecordModel | None = None
+        cleaned_args = raw_args
+        seq_match = re.search(r"(?:^|\s)#(\d+)(?=\s|$)", raw_args)
+        if seq_match:
+            linked_seq = int(seq_match.group(1))
+            linked_record = self.repo.get_record(linked_seq)
+            if linked_record is None:
+                self.governance.refund_meme_quota(event.sender.user_id, quota_token)
+                await self.bridge.send_text(event.chat_id, f"未找到语录 #{linked_seq}。", source=source)
+                return {"handled": True, "command": "meme", "status": "quote_not_found"}
+            cleaned_args = (raw_args[: seq_match.start()] + " " + raw_args[seq_match.end() :]).strip()
 
         at_ids = [seg.user_id for seg in event.at_segments() if seg.user_id]
-        parsed = self.meme_service.parse_arguments(tpl, raw_args, at_user_ids=at_ids)
+        parsed = self.meme_service.parse_arguments(tpl, cleaned_args, at_user_ids=at_ids)
 
         # Optional image attached in current message or reply_to
         extra_images: list[bytes] = []
@@ -632,6 +718,16 @@ class CommandRouter:
             resolved = self.media_store.resolve_path(seg.file_path) if seg.file_path else None
             if resolved and resolved.exists():
                 extra_images.append(resolved.read_bytes())
+
+        if linked_record is not None:
+            if linked_record.sender and linked_record.sender not in parsed.accounts:
+                parsed.accounts = [linked_record.sender, *parsed.accounts]
+            if linked_record.kind == "text" and linked_record.content.strip() and not parsed.texts:
+                parsed.texts = [linked_record.content.strip()]
+            elif linked_record.kind == "image" and linked_record.file_path and not extra_images:
+                resolved_rec = self.media_store.resolve_path(linked_record.file_path)
+                if resolved_rec and resolved_rec.exists():
+                    extra_images.append(resolved_rec.read_bytes())
 
         try:
             out_path = await self.meme_service.render_meme(
@@ -643,11 +739,10 @@ class CommandRouter:
                 fallback_sender=event.sender.user_id,
             )
         except Exception as exc:
+            self.governance.refund_meme_quota(event.sender.user_id, quota_token)
             await self.bridge.send_text(event.chat_id, f"生成表情失败：{exc}", source=source)
             return {"handled": True, "command": "meme", "error": str(exc)}
-
-        self.governance.consume_meme_quota(event.sender.user_id)
-        final_meme = self.media_store.fit_outbound_image(out_path, exempt=False)
+        final_meme = await self.media_store.fit_outbound_image_async(out_path, exempt=False)
         await self.bridge.send_image(event.chat_id, str(final_meme), source=source, meta={"meme": tpl.key})
         return {"handled": True, "command": "meme", "meme_key": tpl.key}
 
