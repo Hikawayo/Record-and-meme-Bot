@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, RefreshCw, RotateCcw, Server, Wifi, WifiOff } from 'lucide-react';
+import { Activity, Database, HardDrive, RefreshCw, RotateCcw, Server, Trash2, Wifi, WifiOff } from 'lucide-react';
 import { apiGet, apiJson } from '../lib/api';
 
 interface HealthPayload {
@@ -63,6 +63,60 @@ export const HealthTab: React.FC<HealthTabProps> = ({ onToast }) => {
   const [data, setData] = useState<HealthPayload | null>(null);
   const [opsResult, setOpsResult] = useState<Record<string, unknown> | null>(null);
   const [opsBusy, setOpsBusy] = useState('');
+  const [audit, setAudit] = useState<{
+    orphan_count: number;
+    orphan_bytes: number;
+    thumbnail_count: number;
+    thumbnail_bytes: number;
+    suspected_duplicates_count: number;
+    suspected_duplicates: Array<{ seq_a: number; seq_b: number; phash_dist: number; dhash_dist: number }>;
+    db_backups: Array<{ filename: string; size: number; mtime: number }>;
+  } | null>(null);
+  const [auditBusy, setAuditBusy] = useState(false);
+
+  const loadAudit = useCallback(async () => {
+    setAuditBusy(true);
+    try {
+      const res = await apiGet<NonNullable<typeof audit>>('/api/health/storage-audit');
+      setAudit(res);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '存储体检失败');
+    } finally {
+      setAuditBusy(false);
+    }
+  }, [onToast]);
+
+  const handleCleanup = async (cleanOrphans: boolean, cleanThumbnails: boolean) => {
+    setAuditBusy(true);
+    try {
+      const res = await apiJson<{ removed_orphans: number; removed_thumbnails: number; freed_bytes: number }>(
+        '/api/health/storage-cleanup',
+        'POST',
+        { clean_orphans: cleanOrphans, clean_thumbnails: cleanThumbnails },
+      );
+      onToast(
+        `清理完成：孤儿文件 ${res.removed_orphans}，缩略图 ${res.removed_thumbnails}（释放 ${Math.round(res.freed_bytes / 1024)} KB）`,
+      );
+      await loadAudit();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '清理失败');
+    } finally {
+      setAuditBusy(false);
+    }
+  };
+
+  const handleManualBackup = async () => {
+    setAuditBusy(true);
+    try {
+      const res = await apiJson<{ filename: string; size: number }>('/api/health/db-backup', 'POST');
+      onToast(`数据库热备完成：${res.filename}`);
+      await loadAudit();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '热备失败');
+    } finally {
+      setAuditBusy(false);
+    }
+  };
 
   const loadHealth = useCallback(async () => {
     try {
@@ -223,6 +277,71 @@ export const HealthTab: React.FC<HealthTabProps> = ({ onToast }) => {
             </table>
           )}
         </div>
+      </div>
+
+      <div className="c-card">
+        <div className="toolbar" style={{ marginBottom: 12 }}>
+          <strong style={{ color: 'var(--ink-deep)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <HardDrive size={16} />
+            <span>存储体检与 SQLite 热备</span>
+          </strong>
+          <div className="spacer" />
+          <button type="button" className="c-btn-chip" disabled={auditBusy} onClick={() => void loadAudit()}>
+            <RefreshCw size={13} />
+            <span>{audit ? '重新体检' : '开始体检'}</span>
+          </button>
+          <button type="button" className="c-btn-chip" disabled={auditBusy} onClick={() => void handleManualBackup()}>
+            <Database size={13} />
+            <span>立即热备</span>
+          </button>
+        </div>
+
+        {audit ? (
+          <div className="a2ui-col" style={{ gap: 12 }}>
+            <div className="toolbar" style={{ marginBottom: 0 }}>
+              <span className="c-badge">孤儿文件：{audit.orphan_count}（{Math.round(audit.orphan_bytes / 1024)} KB）</span>
+              <span className="c-badge">缩略图缓存：{audit.thumbnail_count}（{Math.round(audit.thumbnail_bytes / 1024)} KB）</span>
+              <span className="c-badge warm">疑似重复图对：{audit.suspected_duplicates_count}</span>
+              <span className="c-badge brand">历史热备：{audit.db_backups.length} / 15</span>
+              <div className="spacer" />
+              {audit.orphan_count > 0 ? (
+                <button
+                  type="button"
+                  className="c-btn-chip danger"
+                  disabled={auditBusy}
+                  onClick={() => void handleCleanup(true, false)}
+                >
+                  <Trash2 size={13} />
+                  <span>清理孤儿文件</span>
+                </button>
+              ) : null}
+              {audit.thumbnail_count > 0 ? (
+                <button
+                  type="button"
+                  className="c-btn-chip"
+                  disabled={auditBusy}
+                  onClick={() => void handleCleanup(false, true)}
+                >
+                  <Trash2 size={13} />
+                  <span>清空缩略图</span>
+                </button>
+              ) : null}
+            </div>
+            {audit.suspected_duplicates.length > 0 ? (
+              <div className="c-slot" style={{ fontSize: 12 }}>
+                疑似感知哈希重复：
+                {audit.suspected_duplicates
+                  .slice(0, 8)
+                  .map((d) => `#${d.seq_a}↔#${d.seq_b} (p=${d.phash_dist},d=${d.dhash_dist})`)
+                  .join(' · ')}
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="c-section" style={{ color: 'var(--ink-muted)', fontSize: 13 }}>
+            点击「开始体检」扫描无引用孤儿文件、缩略图缓存、疑似重复感知哈希与 SQLite 滚动热备状态。
+          </div>
+        )}
       </div>
     </div>
   );

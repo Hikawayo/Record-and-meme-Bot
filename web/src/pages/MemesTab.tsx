@@ -282,13 +282,12 @@ export const MemesTab: React.FC<MemesTabProps> = ({ isAdmin, onToast }) => {
 
           <div className="spacer" />
 
-          <button type="button" className="c-btn-cta" onClick={() => void openBatchModal()}>
-            <Download size={14} />
-            <span>批量生成 ZIP</span>
-          </button>
-
           {isAdmin ? (
             <>
+              <button type="button" className="c-btn-cta" onClick={() => void openBatchModal()}>
+                <Download size={14} />
+                <span>批量生成 ZIP</span>
+              </button>
               {selected.size > 0 ? (
                 <>
                   <button

@@ -91,6 +91,30 @@ export const CollectionsTab: React.FC<CollectionsTabProps> = ({ isAdmin, onToast
   }, [loadCollections]);
 
   useEffect(() => {
+    if (!isAdmin || !activeColl) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA')) return;
+      const itemsList = e.clipboardData?.items;
+      if (!itemsList) return;
+      const imgFiles: File[] = [];
+      for (let i = 0; i < itemsList.length; i += 1) {
+        const it = itemsList[i];
+        if (it.kind === 'file' && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) imgFiles.push(f);
+        }
+      }
+      if (imgFiles.length > 0) {
+        e.preventDefault();
+        void handleUploadFiles(imgFiles);
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [isAdmin, activeColl]);
+
+  useEffect(() => {
     if (activeId !== null) {
       void loadItems(activeId);
     }
@@ -329,7 +353,7 @@ export const CollectionsTab: React.FC<CollectionsTabProps> = ({ isAdmin, onToast
                   }}
                 >
                   <Upload size={20} style={{ color: 'var(--brand)', marginBottom: 6 }} />
-                  <div style={{ fontWeight: 600, color: 'var(--ink-deep)', fontSize: 14 }}>拖拽图片到此处或点击批量上传</div>
+                  <div style={{ fontWeight: 600, color: 'var(--ink-deep)', fontSize: 14 }}>拖拽图片、点击上传或 Ctrl+V 直接粘贴入库</div>
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -457,7 +481,21 @@ export const CollectionsTab: React.FC<CollectionsTabProps> = ({ isAdmin, onToast
         </div>
       ) : null}
 
-      <Lightbox src={previewImg} alt="合集大图" onClose={() => setPreviewImg(null)} />
+      {(() => {
+        const gallery = items.filter((it) => it.kind === 'image' && it.original_url).map((it) => it.original_url);
+        const curIdx = previewImg ? gallery.indexOf(previewImg) : -1;
+        const canNav = curIdx >= 0 && gallery.length > 1;
+        return (
+          <Lightbox
+            src={previewImg}
+            alt="合集大图"
+            onClose={() => setPreviewImg(null)}
+            onPrev={canNav ? () => setPreviewImg(gallery[(curIdx - 1 + gallery.length) % gallery.length]) : undefined}
+            onNext={canNav ? () => setPreviewImg(gallery[(curIdx + 1) % gallery.length]) : undefined}
+            counter={canNav ? `${curIdx + 1} / ${gallery.length}` : undefined}
+          />
+        );
+      })()}
     </div>
   );
 };

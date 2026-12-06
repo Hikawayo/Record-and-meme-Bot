@@ -76,8 +76,44 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
   const [remarkGroup, setRemarkGroup] = useState('');
   const [remarkValue, setRemarkValue] = useState('');
   const [loading, setLoading] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archivePeriod, setArchivePeriod] = useState('all');
+  const [archiveData, setArchiveData] = useState<{
+    period: string;
+    total_records: number;
+    text_records: number;
+    image_records: number;
+    total_hits: number;
+    available_months: string[];
+    top_recorded: Array<{ sender: string; name: string; cnt: number }>;
+    top_recorders: Array<{ recorder: string; name: string; cnt: number }>;
+    top_hits: Array<{ seq: number; sender: string; sender_name: string; content: string; hit_count: number }>;
+  } | null>(null);
 
-  const loadAll = useCallback(async () => {
+  const loadArchive = useCallback(
+    async (period: string) => {
+      try {
+        const res = await apiGet<NonNullable<typeof archiveData>>(
+          `/api/records/archive?period=${encodeURIComponent(period)}`,
+        );
+        setArchiveData(res);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : '加载群史档案失败');
+      }
+    },
+    [onToast],
+  );
+
+  const loadStats = useCallback(async () => {
+    try {
+      const statRes = await apiGet<StatsData>('/api/records/stats');
+      setStats(statRes);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '加载统计失败');
+    }
+  }, [onToast]);
+
+  const loadRecords = useCallback(async () => {
     setLoading(true);
     try {
       const qs = new URLSearchParams({
@@ -87,13 +123,9 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
         kind,
         keyword,
       });
-      const [recRes, statRes] = await Promise.all([
-        apiGet<{ items: RecordItem[]; total: number }>(`/api/records?${qs}`),
-        apiGet<StatsData>('/api/records/stats'),
-      ]);
+      const recRes = await apiGet<{ items: RecordItem[]; total: number }>(`/api/records?${qs}`);
       setItems(recRes.items);
       setTotal(recRes.total);
-      setStats(statRes);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '加载记录失败');
     } finally {
@@ -101,9 +133,17 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
     }
   }, [page, pageSize, groupId, kind, keyword, onToast]);
 
+  const loadAll = useCallback(async () => {
+    await Promise.all([loadRecords(), loadStats()]);
+  }, [loadRecords, loadStats]);
+
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    void loadStats();
+  }, [loadStats]);
+
+  useEffect(() => {
+    void loadRecords();
+  }, [loadRecords]);
 
   const openDetail = async (seq: number) => {
     try {
@@ -203,7 +243,19 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
           </div>
           <div className="metric-card">
             <div className="metric-label">累计含典量</div>
-            <div className="metric-value warm">{stats.total_hits}</div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div className="metric-value warm">{stats.total_hits}</div>
+              <button
+                type="button"
+                className="c-btn-chip"
+                onClick={() => {
+                  setArchiveOpen(true);
+                  void loadArchive(archivePeriod);
+                }}
+              >
+                群史看板
+              </button>
+            </div>
           </div>
         </div>
       ) : null}
@@ -492,6 +544,78 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
         </div>
       ) : null}
 
+      {archiveOpen ? (
+        <div className="modal-backdrop" onClick={() => setArchiveOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+              <strong style={{ color: 'var(--ink-deep)' }}>群聊记忆看板</strong>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <select
+                  className="c-select"
+                  style={{ width: 140 }}
+                  value={archivePeriod}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setArchivePeriod(next);
+                    void loadArchive(next);
+                  }}
+                >
+                  <option value="all">全部时间</option>
+                  {(archiveData?.available_months || []).map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+                <button type="button" className="c-btn-chip" onClick={() => setArchiveOpen(false)}>
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+            {archiveData ? (
+              <div className="a2ui-col" style={{ gap: 12, fontSize: 13 }}>
+                <div className="toolbar" style={{ marginBottom: 0 }}>
+                  <span className="c-badge brand">总收录：{archiveData.total_records}</span>
+                  <span className="c-badge">文字：{archiveData.text_records}</span>
+                  <span className="c-badge">图片：{archiveData.image_records}</span>
+                  <span className="c-badge warm">含典量：{archiveData.total_hits}</span>
+                </div>
+                <div className="a2ui-row">
+                  <div className="c-section">
+                    <div style={{ fontWeight: 600, marginBottom: 6 }}>被记录最多</div>
+                    {archiveData.top_recorded.slice(0, 5).map((r, i) => (
+                      <div key={r.sender + i}>
+                        {i + 1}. {r.name || r.sender} — {r.cnt} 条
+                      </div>
+                    ))}
+                  </div>
+                  <div className="c-section">
+                    <div style={{ fontWeight: 600, marginBottom: 6 }}>热心记录人</div>
+                    {archiveData.top_recorders.slice(0, 5).map((r, i) => (
+                      <div key={r.recorder + i}>
+                        {i + 1}. {r.name || r.recorder} — {r.cnt} 条
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                {archiveData.top_hits.length > 0 ? (
+                  <div className="c-section">
+                    <div style={{ fontWeight: 600, marginBottom: 6 }}>热门典中典</div>
+                    {archiveData.top_hits.map((h) => (
+                      <div key={h.seq}>
+                        #{h.seq} {h.sender_name || h.sender}：{h.content ? h.content.slice(0, 32) : '[图片]'}（x{h.hit_count}）
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div style={{ color: 'var(--ink-muted)' }}>加载中…</div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
       {remarkModal ? (
         <div className="modal-backdrop" onClick={() => setRemarkModal(false)}>
           <div className="modal-card compact" onClick={(e) => e.stopPropagation()}>
@@ -527,7 +651,21 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
           </div>
         </div>
       ) : null}
-      <Lightbox src={lightboxSrc} alt="记录原图" onClose={() => setLightboxSrc(null)} />
+      {(() => {
+        const gallery = items.filter((it) => it.kind === 'image' && it.original_url).map((it) => it.original_url);
+        const curIdx = lightboxSrc ? gallery.indexOf(lightboxSrc) : -1;
+        const canNav = curIdx >= 0 && gallery.length > 1;
+        return (
+          <Lightbox
+            src={lightboxSrc}
+            alt="记录原图"
+            onClose={() => setLightboxSrc(null)}
+            onPrev={canNav ? () => setLightboxSrc(gallery[(curIdx - 1 + gallery.length) % gallery.length]) : undefined}
+            onNext={canNav ? () => setLightboxSrc(gallery[(curIdx + 1) % gallery.length]) : undefined}
+            counter={canNav ? `${curIdx + 1} / ${gallery.length}` : undefined}
+          />
+        );
+      })()}
     </div>
   );
 };
