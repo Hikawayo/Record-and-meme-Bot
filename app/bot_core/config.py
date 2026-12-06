@@ -22,6 +22,7 @@ class AppSection(BaseModel):
     debug_mode: bool = True
     dry_run: bool = False
     log_level: str = "INFO"
+    auto_backup_interval_hours: int = 24
 
 
 class WebAdminSection(BaseModel):

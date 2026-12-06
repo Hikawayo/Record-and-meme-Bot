@@ -62,6 +62,15 @@ class BotRuntime:
         self.bridge.set_event_handler(self._on_bridge_event)
         self.config_mgr.register_reload_callback(self._on_config_reload)
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._last_auto_backup_ts: float = self._detect_latest_scheduled_backup_mtime()
+
+    def _detect_latest_scheduled_backup_mtime(self) -> float:
+        if not self.db.backup_dir.exists():
+            return 0.0
+        backups = list(self.db.backup_dir.glob("bot_scheduled_*.db"))
+        if not backups:
+            return 0.0
+        return max(p.stat().st_mtime for p in backups)
 
     async def _on_bridge_event(self, event) -> None:
         await self.router.handle_event(event, source="bridge")
@@ -95,6 +104,15 @@ class BotRuntime:
                     logger.info("Cleaned %d expired temp files", removed)
             except Exception:
                 logger.exception("Error during periodic temp cleanup")
+            try:
+                interval_h = int(self.config_mgr.config.app.auto_backup_interval_hours or 0)
+                if interval_h > 0:
+                    now_ts = time.time()
+                    if (now_ts - self._last_auto_backup_ts) >= interval_h * 3600:
+                        await asyncio.to_thread(self.db.backup_database, "scheduled")
+                        self._last_auto_backup_ts = now_ts
+            except Exception:
+                logger.exception("Error during scheduled SQLite hot backup")
             await asyncio.sleep(1800)
 
     def uptime_seconds(self) -> int:

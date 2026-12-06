@@ -54,10 +54,9 @@ def create_app(
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request, response: Response, body: LoginRequest):
-        cfg = rt.config_mgr.config
         if body.quick_debug:
-            if not (cfg.app.debug_mode and cfg.web_admin.allow_debug_quick_admin):
-                raise HTTPException(status_code=403, detail="当前未开启调试快捷管理员登录")
+            if not auth.can_use_debug_quick_admin(request):
+                raise HTTPException(status_code=403, detail="调试快捷登录仅允许本机回环访问且需开启调试模式")
             auth.create_session(response)
             return {"ok": True, "role": "admin", "is_admin": True}
         if not auth.verify_password(body.password):

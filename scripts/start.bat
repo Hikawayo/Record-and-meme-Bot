@@ -55,7 +55,7 @@ if exist "data\bot.pid" (
 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'app[\\/]main\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 
 set "PORT=8080"
-for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "$c = Get-Content -Raw 'data\config.toml' -ErrorAction SilentlyContinue; if ($c -match '(?ms)\[web_admin\].*?port\s*=\s*(\d+)') { $Matches[1] } else { '8080' }"`) do set "PORT=%%P"
+for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "$c = Get-Content -Raw 'data\config.toml' -ErrorAction SilentlyContinue; if ($c -match '(?ms)\[web_admin\][^\[]*?port\s*=\s*(\d+)') { $Matches[1] } else { '8080' }"`) do set "PORT=%%P"
 powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort %PORT% -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { $proc = Get-Process -Id $_ -ErrorAction SilentlyContinue; if ($proc -and $proc.ProcessName -like 'python*') { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } }"
 
 echo [INFO] Starting Record-and-meme-Bot on http://127.0.0.1:%PORT% ...

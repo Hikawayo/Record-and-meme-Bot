@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import secrets
 import time
+from collections import deque
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
@@ -20,6 +21,7 @@ class AuthManager:
     def __init__(self, config_mgr: ConfigManager) -> None:
         self.config_mgr = config_mgr
         self._sessions: dict[str, float] = {}
+        self._rate_buckets: dict[tuple[str, str], deque[float]] = {}
 
     def verify_password(self, password: str) -> bool:
         expected = self.config_mgr.config.web_admin.admin_password or ""
@@ -78,6 +80,46 @@ class AuthManager:
         if not self.is_admin(request):
             raise HTTPException(status_code=403, detail="需要管理员权限")
 
+    @staticmethod
+    def client_ip(request: Request) -> str:
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        xri = request.headers.get("x-real-ip", "").strip()
+        if xri:
+            return xri
+        client = getattr(request, "client", None)
+        return getattr(client, "host", "") if client else "unknown"
+
+    def check_guest_rate_limit(
+        self,
+        request: Request,
+        bucket: str,
+        *,
+        limit: int,
+        window_seconds: int = 60,
+    ) -> None:
+        """Enforce per-IP sliding-window rate limit for non-admin guest calls."""
+        if self.is_admin(request):
+            return
+        now = time.monotonic()
+        key = (bucket, self.client_ip(request))
+        dq = self._rate_buckets.setdefault(key, deque())
+        cutoff = now - window_seconds
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+        dq.append(now)
+
+    def can_use_debug_quick_admin(self, request: Request) -> bool:
+        cfg = self.config_mgr.config
+        return bool(
+            cfg.app.debug_mode
+            and cfg.web_admin.allow_debug_quick_admin
+            and self.is_loopback_request(request)
+        )
+
     def status_payload(self, request: Request) -> dict[str, Any]:
         cfg = self.config_mgr.config
         is_loopback = self.is_loopback_request(request)
@@ -89,5 +131,5 @@ class AuthManager:
             "is_loopback": is_loopback,
             "auto_admin_loopback": auto_admin,
             "debug_mode": cfg.app.debug_mode,
-            "allow_debug_quick_admin": cfg.app.debug_mode and cfg.web_admin.allow_debug_quick_admin,
+            "allow_debug_quick_admin": self.can_use_debug_quick_admin(request),
         }
