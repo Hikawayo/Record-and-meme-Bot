@@ -47,7 +47,18 @@ class AuthManager:
             self._sessions.pop(token, None)
         response.delete_cookie(key=SESSION_COOKIE, path="/")
 
+    @staticmethod
+    def is_loopback_request(request: Request) -> bool:
+        """Return True only when the TCP peer is direct local loopback (not proxied from LAN)."""
+        if request.headers.get("x-forwarded-for") or request.headers.get("x-real-ip"):
+            return False
+        client = getattr(request, "client", None)
+        host = getattr(client, "host", "") if client else ""
+        return host in ("127.0.0.1", "::1", "localhost")
+
     def is_admin(self, request: Request) -> bool:
+        if self.config_mgr.config.web_admin.auto_admin_on_loopback and self.is_loopback_request(request):
+            return True
         token = request.cookies.get(SESSION_COOKIE, "")
         if not token:
             auth_header = request.headers.get("Authorization", "")
@@ -69,9 +80,14 @@ class AuthManager:
 
     def status_payload(self, request: Request) -> dict[str, Any]:
         cfg = self.config_mgr.config
+        is_loopback = self.is_loopback_request(request)
+        auto_admin = cfg.web_admin.auto_admin_on_loopback and is_loopback
+        admin = self.is_admin(request)
         return {
-            "role": "admin" if self.is_admin(request) else "guest",
-            "is_admin": self.is_admin(request),
+            "role": "admin" if admin else "guest",
+            "is_admin": admin,
+            "is_loopback": is_loopback,
+            "auto_admin_loopback": auto_admin,
             "debug_mode": cfg.app.debug_mode,
             "allow_debug_quick_admin": cfg.app.debug_mode and cfg.web_admin.allow_debug_quick_admin,
         }

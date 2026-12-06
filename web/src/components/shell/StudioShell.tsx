@@ -157,10 +157,16 @@ export const StudioShell: React.FC<StudioShellProps> = ({
               </button>
 
               {auth.is_admin ? (
-                <button type="button" className="c-btn-chip active" onClick={handleLogout}>
-                  <LogOut size={15} />
-                  <span>管理员</span>
-                </button>
+                auth.auto_admin_loopback ? (
+                  <span className="c-btn-chip active" style={{ cursor: 'default' }}>
+                    <span>本机管理员</span>
+                  </span>
+                ) : (
+                  <button type="button" className="c-btn-chip active" onClick={handleLogout}>
+                    <LogOut size={15} />
+                    <span>管理员</span>
+                  </button>
+                )
               ) : (
                 <button type="button" className="c-btn-chip" onClick={() => setLoginModalOpen(true)}>
                   <Lock size={15} />

@@ -20,7 +20,12 @@ interface IdentityRule {
 
 interface ConfigData {
   app: { debug_mode: boolean; dry_run: boolean; log_level: string };
-  web_admin: { host: string; port: number; allow_debug_quick_admin: boolean };
+  web_admin: {
+    host: string;
+    port: number;
+    auto_admin_on_loopback: boolean;
+    allow_debug_quick_admin: boolean;
+  };
   bridge: {
     enabled: boolean;
     ws_url: string;
@@ -60,6 +65,9 @@ interface ConfigData {
     phash_similar_threshold: number;
     dhash_similar_threshold: number;
     similar_action: 'warn_skip' | 'warn_save';
+    outbound_max_width: number;
+    outbound_max_height: number;
+    exempt_custom_collections: boolean;
   };
   card_renderer: {
     image_max_width: number;
@@ -75,6 +83,59 @@ interface ConfigData {
     autofill_quote_text: boolean;
   };
 }
+
+interface NumberInputProps {
+  value: number;
+  min?: number;
+  max?: number;
+  fallback: number;
+  onCommit: (next: number) => void;
+}
+
+const NumberInput: React.FC<NumberInputProps> = ({ value, min = 0, max = 999999, fallback, onCommit }) => {
+  const [draft, setDraft] = useState<string>(String(value));
+
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+
+  const commit = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      setDraft(String(fallback));
+      onCommit(fallback);
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      setDraft(String(value));
+      return;
+    }
+    const clamped = Math.min(max, Math.max(min, Math.round(parsed)));
+    setDraft(String(clamped));
+    onCommit(clamped);
+  };
+
+  return (
+    <input
+      className="c-input tabular"
+      type="text"
+      inputMode="numeric"
+      value={draft}
+      onChange={(e) => {
+        const v = e.target.value.replace(/[^\d]/g, '');
+        setDraft(v);
+        if (v !== '') {
+          const parsed = Number(v);
+          if (Number.isFinite(parsed)) {
+            onCommit(parsed);
+          }
+        }
+      }}
+      onBlur={() => commit(draft)}
+    />
+  );
+};
 
 interface BackupEntry {
   filename: string;
@@ -305,6 +366,19 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
               />
               <span>启用 Bridge WS</span>
             </label>
+            <label className="a2ui-checkbox">
+              <input
+                type="checkbox"
+                checked={cfg.web_admin?.auto_admin_on_loopback ?? true}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    web_admin: { ...cfg.web_admin, auto_admin_on_loopback: e.target.checked },
+                  })
+                }
+              />
+              <span>本机 127.0.0.1 自动管理员</span>
+            </label>
           </div>
 
           <div>
@@ -423,50 +497,55 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
           </div>
 
           <hr className="a2ui-divider" />
-          <strong style={{ color: 'var(--ink-deep)' }}>语录卡片图片与动图设置</strong>
+          <strong style={{ color: 'var(--ink-deep)' }}>出口整图压缩与动图设置（作用于语录卡与表情包，帮助卡恒豁免）</strong>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div>
-              <label className="c-label">内嵌图片最大宽度 (px)</label>
-              <input
-                className="c-input tabular"
-                type="number"
-                min={80}
-                max={1200}
-                value={cfg.card_renderer?.image_max_width ?? 320}
-                onChange={(e) =>
+              <label className="c-label">出口整图最大宽度 (px，0=不限)</label>
+              <NumberInput
+                value={cfg.media?.outbound_max_width ?? 320}
+                min={0}
+                max={2000}
+                fallback={320}
+                onCommit={(val) =>
                   setCfg({
                     ...cfg,
-                    card_renderer: {
-                      ...cfg.card_renderer,
-                      image_max_width: Math.max(80, Number(e.target.value) || 320),
-                    },
+                    media: { ...cfg.media, outbound_max_width: val },
                   })
                 }
               />
             </div>
             <div>
-              <label className="c-label">内嵌图片最大高度 (px)</label>
-              <input
-                className="c-input tabular"
-                type="number"
-                min={80}
-                max={1200}
-                value={cfg.card_renderer?.image_max_height ?? 360}
-                onChange={(e) =>
+              <label className="c-label">出口整图最大高度 (px，0=不限)</label>
+              <NumberInput
+                value={cfg.media?.outbound_max_height ?? 360}
+                min={0}
+                max={2000}
+                fallback={360}
+                onCommit={(val) =>
                   setCfg({
                     ...cfg,
-                    card_renderer: {
-                      ...cfg.card_renderer,
-                      image_max_height: Math.max(80, Number(e.target.value) || 360),
-                    },
+                    media: { ...cfg.media, outbound_max_height: val },
                   })
                 }
               />
             </div>
           </div>
+          <label className="a2ui-checkbox">
+            <input
+              type="checkbox"
+              checked={cfg.media?.exempt_custom_collections ?? true}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  media: { ...cfg.media, exempt_custom_collections: e.target.checked },
+                })
+              }
+            />
+            <span>自定义合集图片豁免压缩（保留原分辨率发送）</span>
+          </label>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div>
-              <label className="c-label">动图语录卡格式</label>
+              <label className="c-label">动图输出格式</label>
               <select
                 className="c-select"
                 value={cfg.card_renderer?.animated_format ?? 'gif'}
@@ -486,19 +565,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
             </div>
             <div>
               <label className="c-label">动图最大帧数</label>
-              <input
-                className="c-input tabular"
-                type="number"
+              <NumberInput
+                value={cfg.card_renderer?.max_animated_frames ?? 60}
                 min={10}
                 max={150}
-                value={cfg.card_renderer?.max_animated_frames ?? 60}
-                onChange={(e) =>
+                fallback={60}
+                onCommit={(val) =>
                   setCfg({
                     ...cfg,
-                    card_renderer: {
-                      ...cfg.card_renderer,
-                      max_animated_frames: Math.max(10, Number(e.target.value) || 60),
-                    },
+                    card_renderer: { ...cfg.card_renderer, max_animated_frames: val },
                   })
                 }
               />

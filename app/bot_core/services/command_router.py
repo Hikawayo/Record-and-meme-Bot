@@ -348,7 +348,8 @@ class CommandRouter:
                 await self.bridge.send_image(chat_id, str(img_path), source=source, meta={"seq": rec.seq})
                 return
         card_path = await self.card_renderer.render_quote_card(rec, original_image=original)
-        await self.bridge.send_image(chat_id, str(card_path), source=source, meta={"seq": rec.seq})
+        final_path = self.media_store.fit_outbound_image(card_path, exempt=original)
+        await self.bridge.send_image(chat_id, str(final_path), source=source, meta={"seq": rec.seq})
 
     async def _cmd_query(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
         tokens = rest.split()
@@ -419,13 +420,19 @@ class CommandRouter:
         *,
         source: str = "bridge",
     ) -> None:
+        coll = self.repo.get_collection(item.coll_id)
+        is_custom_exempt = bool(
+            coll is not None
+            and coll.kind == "custom"
+            and self.config_mgr.config.media.exempt_custom_collections
+        )
         if item.seq > 0:
             rec = self.repo.get_record(item.seq)
             if rec:
-                await self._send_record_output(chat_id, rec, source=source)
+                await self._send_record_output(chat_id, rec, original=is_custom_exempt, source=source)
                 return
         if item.kind == "image" and item.file_path:
-            img_path = self.media_store.ensure_sendable_image(item.file_path)
+            img_path = self.media_store.ensure_sendable_image(item.file_path, exempt=is_custom_exempt)
             if img_path and img_path.exists():
                 await self.bridge.send_image(chat_id, str(img_path), source=source, meta={"coll_id": item.coll_id})
                 return
@@ -440,7 +447,8 @@ class CommandRouter:
             file_path=item.file_path,
         )
         card = await self.card_renderer.render_quote_card(pseudo)
-        await self.bridge.send_image(chat_id, str(card), source=source, meta={"coll_id": item.coll_id})
+        final_card = self.media_store.fit_outbound_image(card, exempt=is_custom_exempt)
+        await self.bridge.send_image(chat_id, str(final_card), source=source, meta={"coll_id": item.coll_id})
 
     async def _cmd_random_quote_pool(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
         """HARD ISOLATION: /随机 draws strictly from records + person collections."""
@@ -639,7 +647,8 @@ class CommandRouter:
             return {"handled": True, "command": "meme", "error": str(exc)}
 
         self.governance.consume_meme_quota(event.sender.user_id)
-        await self.bridge.send_image(event.chat_id, str(out_path), source=source, meta={"meme": tpl.key})
+        final_meme = self.media_store.fit_outbound_image(out_path, exempt=False)
+        await self.bridge.send_image(event.chat_id, str(final_meme), source=source, meta={"meme": tpl.key})
         return {"handled": True, "command": "meme", "meme_key": tpl.key}
 
     async def _cmd_random_meme(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:

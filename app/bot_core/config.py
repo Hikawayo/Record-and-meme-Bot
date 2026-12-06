@@ -28,6 +28,7 @@ class WebAdminSection(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8080
     admin_password: str = "change-me-in-data-config"
+    auto_admin_on_loopback: bool = True
     allow_debug_quick_admin: bool = True
     session_ttl_hours: int = 72
 
@@ -139,14 +140,19 @@ class MediaSection(BaseModel):
     hd_area_ratio: float = 1.15
     hd_size_ratio: float = 1.25
     similar_action: Literal["warn_skip", "warn_save"] = "warn_skip"
+    # Unified outbound image compression limits (0 = unlimited). Applies to quote cards & memes.
+    outbound_max_width: int = 320
+    outbound_max_height: int = 360
+    # Exempt custom collections (e.g. /随机图片) from outbound image compression by default
+    exempt_custom_collections: bool = True
 
 
 class CardRendererSection(BaseModel):
     font_path: str = ""
     min_width: int = 360
     max_width: int = 760
-    image_max_width: int = 320
-    image_max_height: int = 360
+    image_max_width: int = 560
+    image_max_height: int = 640
     animated_format: Literal["gif", "webp"] = "gif"
     max_animated_frames: int = 60
     avatar_size: int = 60

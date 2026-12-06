@@ -150,3 +150,81 @@ async def test_card_independent_max_width_height_and_animated_gif_webp(isolated_
     with Image.open(webp_card) as im:
         assert getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) >= 2
 
+
+@pytest.mark.asyncio
+async def test_outbound_whole_image_compression_and_exemptions(isolated_runtime):
+    """Outbound max W/H compresses ENTIRE quote cards & memes while exempting /help and custom collections."""
+    rt = isolated_runtime
+    rt.config_mgr.update(
+        {
+            "media": {
+                "outbound_max_width": 250,
+                "outbound_max_height": 260,
+                "exempt_custom_collections": True,
+            },
+            "card_renderer": {"image_max_width": 560, "image_max_height": 640},
+        },
+        backup=False,
+    )
+    await rt.start()
+    try:
+        # 1. Entire quote card (avatar + header + embedded 600x400 image) must fit inside <= 250x260
+        img_file = rt.media_store.images_dir / "wide_shot.png"
+        img_file.write_bytes(make_test_png(600, 400, seed=55))
+        rec = rt.repo.create_record(
+            sender="a0012345", sender_name="群友", kind="image", file_path="images/wide_shot.png"
+        )
+        await rt.simulator.send_virtual_message(sender_id="u002", text=f"/查询 {rec.seq}")
+        bot_msgs = [m for m in rt.simulator.get_state()["messages"] if m["direction"] == "out" and m["kind"] == "image"]
+        assert bot_msgs
+        with Image.open(bot_msgs[-1]["file_path"]) as im:
+            assert im.width <= 250 and im.height <= 260
+
+        # 2. /help card MUST be exempt (stays full 760px width)
+        await rt.simulator.send_virtual_message(sender_id="u002", text="/help")
+        help_msgs = [m for m in rt.simulator.get_state()["messages"] if m["direction"] == "out" and m["kind"] == "image"]
+        with Image.open(help_msgs[-1]["file_path"]) as im:
+            assert im.width > 500
+
+        # 3. Custom collection image is EXEMPT when exempt_custom_collections=True
+        coll = rt.collection_service.create_collection(name="demo_hd", kind="custom")
+        rel = await rt.media_store.save_collection_image(
+            coll.id, raw_bytes=make_test_png(640, 480, seed=66), filename_hint="hd.png"
+        )
+        rt.repo.add_collection_item(coll_id=coll.id, seq=0, file_path=rel, kind="image")
+        await rt.simulator.send_virtual_message(sender_id="u002", text="/随机图片")
+        c_msgs = [m for m in rt.simulator.get_state()["messages"] if m["direction"] == "out" and m["kind"] == "image"]
+        with Image.open(c_msgs[-1]["file_path"]) as im:
+            assert im.width == 640 and im.height == 480
+
+        # 4. Generated meme is compressed to <= 250x260
+        await rt.simulator.send_virtual_message(sender_id="u002", text="/摸 u001")
+        m_msgs = [m for m in rt.simulator.get_state()["messages"] if m["direction"] == "out" and m["kind"] == "image"]
+        with Image.open(m_msgs[-1]["file_path"]) as im:
+            assert im.width <= 250 and im.height <= 260
+    finally:
+        await rt.stop()
+
+
+def test_loopback_auto_admin_vs_lan_guest(isolated_runtime):
+    """127.0.0.1 direct requests auto-admin; LAN IPs (or proxied X-Forwarded-For) remain guest read-only."""
+    from types import SimpleNamespace
+    from bot_core.web_admin.auth import AuthManager
+
+    auth = AuthManager(isolated_runtime.config_mgr)
+
+    req_local = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={}, cookies={})
+    req_ipv6_local = SimpleNamespace(client=SimpleNamespace(host="::1"), headers={}, cookies={})
+    req_lan = SimpleNamespace(client=SimpleNamespace(host="192.168.1.88"), headers={}, cookies={})
+    req_proxied = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        headers={"x-forwarded-for": "192.168.1.88"},
+        cookies={},
+    )
+
+    assert auth.is_admin(req_local) is True
+    assert auth.is_admin(req_ipv6_local) is True
+    assert auth.is_admin(req_lan) is False
+    assert auth.is_admin(req_proxied) is False
+
+

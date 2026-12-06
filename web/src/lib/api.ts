@@ -1,6 +1,8 @@
 export interface AuthStatus {
   role: 'guest' | 'admin';
   is_admin: boolean;
+  is_loopback?: boolean;
+  auto_admin_loopback?: boolean;
   debug_mode: boolean;
   allow_debug_quick_admin: boolean;
 }

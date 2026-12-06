@@ -17,11 +17,13 @@ dry_run = false
 log_level = "INFO"
 
 [web_admin]
-# Web 管理后台监听地址与端口（默认仅本机回环访问）
+# Web 管理后台监听地址与端口（本机用 127.0.0.1；若需局域网群友访客访问请改为 "0.0.0.0"）
 host = "127.0.0.1"
 port = 8080
-# 管理员登录口令（生产环境请修改为强口令；访客无需登录可只读浏览前 3 个 Tab）
+# 管理员登录口令（局域网访问默认访客只读，需凭此口令登录管理员）
 admin_password = "change-me-in-data-config"
+# 本机 127.0.0.1 / localhost 访问自动授予管理员权限（无需每次登录，局域网其他 IP 仍为访客）
+auto_admin_on_loopback = true
 # 调试模式下是否允许一键本地管理员快捷登录
 allow_debug_quick_admin = true
 # 会话有效期（小时）
@@ -147,6 +149,11 @@ hd_area_ratio = 1.15
 hd_size_ratio = 1.25
 # 相似但未触发高清替换时的处理：warn_skip（仅提示疑似相似不重复入库）或 warn_save
 similar_action = "warn_skip"
+# 出口整图最大宽度与最大高度（像素，0 表示不限制；作用于发出的语录卡与表情包，帮助卡片恒豁免）
+outbound_max_width = 320
+outbound_max_height = 360
+# 自定义合集（custom，如 /随机图片）是否豁免出口压缩（默认 true 不压缩）
+exempt_custom_collections = true
 
 [card_renderer]
 # 自定义字体路径（留空时自动检测系统可用中文字体，如 msyh.ttc / NotoSansCJK）
@@ -154,9 +161,9 @@ font_path = ""
 # 画布宽度自适应区间（像素）
 min_width = 360
 max_width = 760
-# 语录卡片内嵌图片/动图的最大宽度与最大高度（像素，均可在 Web 后台「设置」中随时调整）
-image_max_width = 320
-image_max_height = 360
+# 卡片合成阶段内嵌图参考最大尺寸（最终发出尺寸由 media.outbound_max_width / height 统一等比缩放）
+image_max_width = 560
+image_max_height = 640
 # 动图语录卡输出格式："gif"（最高兼容，采用逐帧优化调色板+抖动保色）或 "webp"（24位真彩不偏色，需聊天客户端支持动图 WebP）
 animated_format = "gif"
 # 动图语录卡最大渲染帧数（保护无独显桌面机内存与速度）

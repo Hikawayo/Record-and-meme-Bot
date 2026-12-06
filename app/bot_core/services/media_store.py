@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 from bot_core.config import ConfigManager
 from bot_core.models import ImageHashModel, RecordModel
@@ -628,22 +628,112 @@ class MediaStore:
             ext = f".{ext}"
         return (self.temp_dir / f"{prefix}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}{ext}").resolve()
 
-    def ensure_sendable_image(self, stored_path: str, *, original: bool = False) -> Path | None:
-        """Resolve local absolute path for Bridge send_image; optionally downscale large images unless original=True."""
+    def fit_outbound_image(
+        self,
+        source_path: Path | str,
+        *,
+        exempt: bool = False,
+    ) -> Path:
+        """Apply unified outbound max_width / max_height compression to the ENTIRE outgoing image.
+
+        Preserves aspect ratio, applies crisp Lanczos + calibrated UnsharpMask for text legibility,
+        and preserves multi-frame animation for GIF/WebP (high-fidelity per-frame Octree GIF or 24-bit WebP).
+        """
+        path = Path(source_path)
+        if exempt or not path.exists():
+            return path.resolve()
+
+        media_cfg = self.config_mgr.config.media
+        card_cfg = self.config_mgr.config.card_renderer
+        max_w = int(media_cfg.outbound_max_width or 0)
+        max_h = int(media_cfg.outbound_max_height or 0)
+        if max_w <= 0 and max_h <= 0:
+            return path.resolve()
+
+        try:
+            with Image.open(path) as img:
+                is_anim = getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1
+                if is_anim:
+                    orig_w, orig_h = img.size
+                else:
+                    frame0 = ImageOps.exif_transpose(img.copy())
+                    orig_w, orig_h = frame0.size
+
+                scale_w = (max_w / orig_w) if (max_w > 0 and orig_w > max_w) else 1.0
+                scale_h = (max_h / orig_h) if (max_h > 0 and orig_h > max_h) else 1.0
+                scale = min(scale_w, scale_h)
+                if scale >= 1.0:
+                    return path.resolve()
+
+                tw = max(1, int(round(orig_w * scale)))
+                th = max(1, int(round(orig_h * scale)))
+                ratio = max(orig_w / tw, orig_h / th)
+                pct = 85 if ratio < 1.8 else 120
+
+                def _scale_frame(src: Image.Image) -> Image.Image:
+                    resized = src.convert("RGBA").resize((tw, th), Image.Resampling.LANCZOS)
+                    rgb = resized.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.8, percent=pct, threshold=2))
+                    out_rgba = rgb.convert("RGBA")
+                    out_rgba.putalpha(resized.getchannel("A"))
+                    return out_rgba
+
+                if is_anim:
+                    n_frames = getattr(img, "n_frames", 1)
+                    max_frames = max(2, card_cfg.max_animated_frames)
+                    step = max(1, n_frames // max_frames)
+                    comp_frames: list[Image.Image] = []
+                    durations: list[int] = []
+                    for idx in range(0, n_frames, step):
+                        img.seek(idx)
+                        fr = _scale_frame(img.copy())
+                        comp_frames.append(fr.convert("RGB"))
+                        dur = int(img.info.get("duration") or 80) * step
+                        durations.append(max(30, dur))
+
+                    if card_cfg.animated_format == "webp":
+                        out = self.make_temp_output_path("out_anim", ".webp")
+                        comp_frames[0].save(
+                            out,
+                            format="WEBP",
+                            save_all=True,
+                            append_images=comp_frames[1:],
+                            duration=durations,
+                            loop=0,
+                            quality=88,
+                            method=4,
+                        )
+                        return out
+
+                    gif_frames = [
+                        f.quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.FLOYDSTEINBERG)
+                        for f in comp_frames
+                    ]
+                    out = self.make_temp_output_path("out_anim", ".gif")
+                    gif_frames[0].save(
+                        out,
+                        format="GIF",
+                        save_all=True,
+                        append_images=gif_frames[1:],
+                        duration=durations,
+                        loop=0,
+                        disposal=2,
+                        optimize=False,
+                    )
+                    return out
+
+                scaled = _scale_frame(frame0)
+                out = self.make_temp_output_path("out_fit", ".png")
+                scaled.convert("RGB").save(out, format="PNG")
+                return out
+        except Exception:
+            logger.exception("fit_outbound_image failed for %s; falling back to original", path)
+            return path.resolve()
+
+    def ensure_sendable_image(self, stored_path: str, *, original: bool = False, exempt: bool = False) -> Path | None:
+        """Resolve local absolute path for Bridge send_image and optionally apply outbound compression."""
         resolved = self.resolve_path(stored_path)
         if not resolved or not resolved.exists():
             return None
-        if original:
+        if original or exempt:
             return resolved.resolve()
-        try:
-            with Image.open(resolved) as img:
-                is_anim = getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1
-                if is_anim or max(img.size) <= 1600:
-                    return resolved.resolve()
-                resized = ImageOps.exif_transpose(img.copy())
-                resized.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-                out = self.make_temp_output_path("scaled", ".png")
-                resized.save(out, format="PNG")
-                return out
-        except Exception:
-            return resolved.resolve()
+        return self.fit_outbound_image(resolved, exempt=False)
