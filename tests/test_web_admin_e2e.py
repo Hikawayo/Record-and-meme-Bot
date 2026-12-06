@@ -7,6 +7,7 @@ import zipfile
 
 from fastapi.testclient import TestClient
 
+from bot_core.storage.database import CURRENT_SCHEMA_VERSION
 from bot_core.web_admin.app import create_app
 from tests.conftest import make_test_png
 
@@ -15,7 +16,7 @@ def test_web_admin_all_five_tabs_and_simulator_e2e(isolated_runtime):
     rt = isolated_runtime
     app = create_app(rt.project_root, runtime=rt)
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         # Authenticate as admin via debug quick login
         assert client.post("/api/auth/login", json={"quick_debug": True}).status_code == 200
 
@@ -124,7 +125,7 @@ def test_web_admin_all_five_tabs_and_simulator_e2e(isolated_runtime):
 
         # 6. Health tab: overview & Bridge ops endpoint response format
         health = client.get("/api/health").json()
-        assert health["schema_version"] == 1
+        assert health["schema_version"] == CURRENT_SCHEMA_VERSION
         assert "bridge" in health and "meme_engine" in health
 
 
@@ -181,4 +182,3 @@ def test_real_uvicorn_tcp_login_and_memes(isolated_runtime):
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
-

@@ -61,6 +61,7 @@ def isolated_runtime(tmp_path: Path):
                 "meme_quota_limit": 2,
                 "meme_quota_window_seconds": 300,
                 "quota_warn_recall_seconds": 0,
+                "group_cooldown_seconds": 0,
             },
         },
         backup=False,

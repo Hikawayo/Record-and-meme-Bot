@@ -178,7 +178,7 @@ def test_bridge_protocol_envelope_mapping_and_web_api_security(isolated_runtime)
         assert client.get("/api/media/file", params={"path": "bot.db"}).status_code == 403
 
         # Admin login unlocks health, settings, A2UI playground, and simulator
-        login = client.post("/api/auth/login", json={"quick_debug": True})
+        login = client.post("/api/auth/login", json={"password": rt.config_mgr.config.web_admin.admin_password})
         assert login.status_code == 200
         assert client.get("/api/health").status_code == 200
         assert client.get("/api/settings").status_code == 200
