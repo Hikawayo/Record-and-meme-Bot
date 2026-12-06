@@ -11,6 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { Lightbox } from '../components/Lightbox';
 import { apiGet, apiJson, formatMsTime } from '../lib/api';
 
 interface RecordItem {
@@ -70,6 +71,7 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [detail, setDetail] = useState<RecordItem | null>(null);
   const [previewMode, setPreviewMode] = useState<'original' | 'card'>('original');
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [remarkModal, setRemarkModal] = useState(false);
   const [remarkGroup, setRemarkGroup] = useState('');
   const [remarkValue, setRemarkValue] = useState('');
@@ -310,7 +312,7 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
             const isSel = selected.has(rec.seq);
             return (
               <div key={rec.seq} className={`record-tile ${isSel ? 'selected' : ''}`}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <div className="feed-meta">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     {isAdmin ? (
                       <button
@@ -319,17 +321,23 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
                         style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'var(--brand)' }}
                         aria-label={`选择 #${rec.seq}`}
                       >
-                        {isSel ? <CheckSquare size={17} /> : <Square size={17} />}
+                        {isSel ? <CheckSquare size={15} /> : <Square size={15} />}
                       </button>
                     ) : null}
-                    <span className="c-badge brand">#{rec.seq}</span>
-                    {rec.hit_count > 1 ? <span className="c-badge warm">×{rec.hit_count}</span> : null}
+                    <span className="tabular" style={{ fontWeight: 700, color: 'var(--brand-ink)' }}>
+                      #{rec.seq}
+                    </span>
+                    {rec.hit_count > 1 ? (
+                      <span className="tabular" style={{ fontWeight: 600, color: 'var(--warm-accent)' }}>
+                        ×{rec.hit_count}
+                      </span>
+                    ) : null}
                   </div>
-                  {rec.no_card === 1 ? <span className="c-badge">纯图</span> : null}
+                  {rec.no_card === 1 ? <span>纯图</span> : null}
                 </div>
 
                 {rec.kind === 'image' ? (
-                  <div className="thumb-frame" onClick={() => void openDetail(rec.seq)}>
+                  <div className="thumb-frame" onClick={() => setLightboxSrc(rec.original_url)}>
                     <img src={rec.thumb_url} alt={`#${rec.seq}`} loading="lazy" />
                   </div>
                 ) : (
@@ -338,11 +346,11 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
                   </div>
                 )}
 
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
-                  <strong style={{ color: 'var(--ink-deep)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <div className="feed-meta">
+                  <strong style={{ color: 'var(--ink-deep)', fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {rec.sender_name || rec.sender || '匿名'}
                   </strong>
-                  <span className="tabular" style={{ color: 'var(--ink-muted)', fontSize: 12 }}>
+                  <span className="tabular">
                     {formatMsTime(rec.sent_at, rec.created_at.slice(0, 16))}
                   </span>
                 </div>
@@ -350,7 +358,7 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
                 <div style={{ display: 'flex', gap: 6, marginTop: 'auto' }}>
                   <button
                     type="button"
-                    className="c-btn-chip"
+                    className="feed-btn"
                     style={{ flex: 1 }}
                     onClick={() => void openDetail(rec.seq)}
                   >
@@ -360,7 +368,7 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
                   {isAdmin && rec.kind === 'image' ? (
                     <button
                       type="button"
-                      className={`c-btn-chip ${rec.no_card ? 'active' : ''}`}
+                      className={`feed-btn ${rec.no_card ? 'active' : ''}`}
                       onClick={() => void handleToggleNoCard(rec)}
                       title="切换纯图片/卡片"
                     >
@@ -370,7 +378,7 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
                   {isAdmin ? (
                     <button
                       type="button"
-                      className="c-btn-chip danger"
+                      className="feed-btn danger"
                       onClick={() => void handleDelete([rec.seq])}
                       title="删除"
                     >
@@ -519,6 +527,7 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
           </div>
         </div>
       ) : null}
+      <Lightbox src={lightboxSrc} alt="记录原图" onClose={() => setLightboxSrc(null)} />
     </div>
   );
 };

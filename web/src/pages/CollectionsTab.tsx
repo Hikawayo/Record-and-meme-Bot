@@ -8,6 +8,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { Lightbox } from '../components/Lightbox';
 import { apiForm, apiGet, apiJson } from '../lib/api';
 
 interface CollectionInfo {
@@ -373,14 +374,15 @@ export const CollectionsTab: React.FC<CollectionsTabProps> = ({ isAdmin, onToast
                     ) : (
                       <div className="quote-snippet">{it.content || '(文本条目)'}</div>
                     )}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span className="c-badge tabular">{it.seq > 0 ? `#${it.seq}` : `ID ${it.id}`}</span>
+                    <div className="feed-meta">
+                      <span className="tabular">{it.seq > 0 ? `#${it.seq}` : `ID ${it.id}`}</span>
                       {isAdmin ? (
                         <button
                           type="button"
-                          className="c-btn-chip danger"
-                          style={{ padding: '4px 8px' }}
+                          className="feed-btn danger"
+                          style={{ padding: '3px 7px' }}
                           onClick={() => void handleRemoveItem(it.id)}
+                          title="移除"
                         >
                           <Trash2 size={13} />
                         </button>
@@ -455,15 +457,7 @@ export const CollectionsTab: React.FC<CollectionsTabProps> = ({ isAdmin, onToast
         </div>
       ) : null}
 
-      {previewImg ? (
-        <div className="modal-backdrop" onClick={() => setPreviewImg(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="a2ui-image-frame" style={{ maxHeight: '76dvh' }}>
-              <img src={previewImg} alt="preview" style={{ maxHeight: '72dvh' }} />
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <Lightbox src={previewImg} alt="合集大图" onClose={() => setPreviewImg(null)} />
     </div>
   );
 };

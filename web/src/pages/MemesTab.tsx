@@ -332,41 +332,46 @@ export const MemesTab: React.FC<MemesTabProps> = ({ isAdmin, onToast }) => {
                 className={`record-tile ${isSel ? 'selected' : ''}`}
                 style={{ opacity: tpl.enabled ? 1 : 0.62 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div className="feed-meta">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                     <button
                       type="button"
                       onClick={() => toggleSelect(tpl.key)}
-                      style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'var(--brand)' }}
+                      style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'var(--brand)', flexShrink: 0 }}
                     >
-                      {isSel ? <CheckSquare size={17} /> : <Square size={17} />}
+                      {isSel ? <CheckSquare size={15} /> : <Square size={15} />}
                     </button>
-                    <strong style={{ color: 'var(--ink-deep)', fontSize: 15 }}>{tpl.keywords[0] || tpl.key}</strong>
+                    <strong style={{ color: 'var(--ink-deep)', fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {tpl.keywords[0] || tpl.key}
+                    </strong>
                   </div>
-                  <span className={`c-badge ${tpl.enabled ? 'brand' : ''}`}>
+                  <span style={{ color: tpl.enabled ? 'var(--brand-ink)' : 'var(--ink-muted)', fontWeight: 600 }}>
                     {tpl.enabled ? '启用' : '禁用'}
                   </span>
                 </div>
 
-                <div className="thumb-frame" onClick={() => void openPlayground(tpl.key)}>
+                <div className="thumb-frame" style={{ cursor: 'pointer' }} onClick={() => void openPlayground(tpl.key)}>
                   <img
                     src={`${tpl.preview_url}?v=${previewSalt}`}
                     alt={tpl.key}
                     loading="lazy"
-                    style={{ objectFit: 'contain', padding: 6 }}
                   />
                 </div>
 
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                  <span className="c-badge">{tpl.key}</span>
-                  {tpl.options.length > 0 ? <span className="c-badge warm">{tpl.options.length} 参数</span> : null}
+                <div className="feed-meta">
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tpl.key}</span>
+                  {tpl.options.length > 0 ? (
+                    <span className="tabular" style={{ color: 'var(--warm-accent)', fontWeight: 600 }}>
+                      {tpl.options.length} 参数
+                    </span>
+                  ) : null}
                 </div>
 
                 <div style={{ display: 'flex', gap: 6, marginTop: 'auto' }}>
                   <button
                     type="button"
-                    className="c-btn-cta"
-                    style={{ flex: 1, padding: '7px 12px', fontSize: 13 }}
+                    className="feed-btn primary"
+                    style={{ flex: 1 }}
                     onClick={() => void openPlayground(tpl.key)}
                   >
                     <Sliders size={13} />
@@ -375,7 +380,7 @@ export const MemesTab: React.FC<MemesTabProps> = ({ isAdmin, onToast }) => {
                   {isAdmin ? (
                     <button
                       type="button"
-                      className={`c-btn-chip ${tpl.enabled ? 'danger' : ''}`}
+                      className={`feed-btn ${tpl.enabled ? 'danger' : ''}`}
                       onClick={() => void handleToggleEnabled([tpl.key], !tpl.enabled)}
                       title={tpl.enabled ? '禁用模板' : '启用模板'}
                     >
