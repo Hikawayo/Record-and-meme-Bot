@@ -147,14 +147,37 @@ class GovernanceService:
             reset_at_str=reset_str,
         )
 
-    def consume_meme_quota(self, user_id: str, now: float | None = None) -> QuotaStatus:
+    def reserve_meme_quota(self, user_id: str, now: float | None = None) -> tuple[QuotaStatus, float | None]:
+        """Atomically pre-deduct one meme quota slot before async rendering to prevent race bypass."""
         now_val = now if now is not None else time.time()
         status = self.get_meme_quota(user_id, now=now_val)
         if not status.allowed:
-            return status
+            return status, None
         key = self.identity.resolve_canonical(user_id) or user_id
-        self._meme_usage.setdefault(key, deque()).append(now_val)
-        return self.get_meme_quota(user_id, now=now_val)
+        dq = self._meme_usage.setdefault(key, deque())
+        # Ensure unique token even if two requests arrive within the same timestamp tick
+        token = now_val
+        while dq and token <= dq[-1]:
+            token = dq[-1] + 1e-6
+        dq.append(token)
+        return self.get_meme_quota(user_id, now=now_val), token
+
+    def refund_meme_quota(self, user_id: str, token: float | None) -> None:
+        """Roll back a previously reserved quota slot if rendering fails."""
+        if token is None:
+            return
+        key = self.identity.resolve_canonical(user_id) or user_id
+        dq = self._meme_usage.get(key)
+        if not dq:
+            return
+        try:
+            dq.remove(token)
+        except ValueError:
+            pass
+
+    def consume_meme_quota(self, user_id: str, now: float | None = None) -> QuotaStatus:
+        status, _ = self.reserve_meme_quota(user_id, now=now)
+        return status
 
     async def send_quota_warning_with_auto_recall(
         self,

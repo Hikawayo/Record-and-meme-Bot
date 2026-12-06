@@ -13,7 +13,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 LEGACY_TABLES = ("records", "collections", "collection_items", "collection_aliases", "image_hashes")
 
@@ -133,6 +133,9 @@ class Database:
                 if user_version < 1:
                     self._migrate_to_v1(tx)
                     tx.execute("PRAGMA user_version = 1;")
+                if user_version < 2:
+                    self._migrate_to_v2(tx)
+                    tx.execute("PRAGMA user_version = 2;")
 
     def _ensure_base_tables(self, conn: sqlite3.Connection) -> None:
         """Ensure all 5 legacy-compatible tables and auxiliary metadata tables exist."""
@@ -179,7 +182,11 @@ class Database:
                 file_path TEXT DEFAULT '',
                 kind TEXT DEFAULT 'image',
                 created_at TEXT DEFAULT '',
-                added_by TEXT DEFAULT ''
+                added_by TEXT DEFAULT '',
+                content TEXT DEFAULT '',
+                sender TEXT DEFAULT '',
+                sender_name TEXT DEFAULT '',
+                sent_at INTEGER DEFAULT 0
             );
             """
         )
@@ -249,6 +256,18 @@ class Database:
         ]
         for sql in indexes:
             conn.execute(sql)
+
+    def _migrate_to_v2(self, conn: sqlite3.Connection) -> None:
+        """Idempotent lossless migration v1 -> v2: extend collection_items for standalone text quotes."""
+        ci_cols = self._table_columns(conn, "collection_items")
+        if "content" not in ci_cols:
+            conn.execute("ALTER TABLE collection_items ADD COLUMN content TEXT DEFAULT '';")
+        if "sender" not in ci_cols:
+            conn.execute("ALTER TABLE collection_items ADD COLUMN sender TEXT DEFAULT '';")
+        if "sender_name" not in ci_cols:
+            conn.execute("ALTER TABLE collection_items ADD COLUMN sender_name TEXT DEFAULT '';")
+        if "sent_at" not in ci_cols:
+            conn.execute("ALTER TABLE collection_items ADD COLUMN sent_at INTEGER DEFAULT 0;")
 
     def get_schema_version(self) -> int:
         with self.read() as conn:

@@ -322,6 +322,15 @@ class IdentityService:
         acct = self.clean_account(account)
         if not acct:
             raise ValueError("账号不能为空")
+        if (
+            acct in (".", "..")
+            or "/" in acct
+            or "\\" in acct
+            or "\x00" in acct
+            or ".." in acct
+            or Path(acct).name != acct
+        ):
+            raise ValueError("账号包含非法路径字符")
         # Validate image bytes via Pillow
         with Image.open(BytesIO(image_bytes)) as img:
             img.load()
@@ -337,7 +346,8 @@ class IdentityService:
         if target == "meme_avatars":
             folder = data_dir / "meme_avatars"
             folder.mkdir(parents=True, exist_ok=True)
-            dest = folder / f"{acct}.meme.png"
+            dest = (folder / f"{acct}.meme.png").resolve()
+            dest.relative_to(folder.resolve())
             with Image.open(BytesIO(image_bytes)) as img:
                 ImageOps.exif_transpose(img).convert("RGBA").save(dest, format="PNG")
             if display_name or wid:
@@ -356,10 +366,21 @@ class IdentityService:
         else:
             folder = data_dir / "avatars"
             folder.mkdir(parents=True, exist_ok=True)
-            dest = folder / f"{acct}{ext}"
-            tmp = folder / f".{acct}.tmp"
+            dest = (folder / f"{acct}{ext}").resolve()
+            dest.relative_to(folder.resolve())
+            tmp = (folder / f".{acct}.tmp").resolve()
+            tmp.relative_to(folder.resolve())
             tmp.write_bytes(image_bytes)
             tmp.replace(dest)
+            # Clean up stale avatars of the same account with different extensions so new upload takes effect
+            for existing in folder.iterdir():
+                if (
+                    existing.is_file()
+                    and existing.stem == acct
+                    and existing.suffix.lower() in IMAGE_EXTENSIONS
+                    and existing.resolve() != dest
+                ):
+                    existing.unlink(missing_ok=True)
             if display_name or wid:
                 meme_dir = data_dir / "meme_avatars"
                 meme_dir.mkdir(parents=True, exist_ok=True)

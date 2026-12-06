@@ -153,6 +153,19 @@ class BridgeClient:
         self._ws_task = None
         self._sender_task = None
         self.ws_connected = False
+        # Resolve any pending receipt/queue futures so callers never hang on shutdown
+        for fut in list(self._pending_receipts.values()):
+            if not fut.done():
+                fut.set_result("")
+        self._pending_receipts.clear()
+        while not self._queue.empty():
+            try:
+                queued = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not queued.future.done():
+                queued.future.set_result("")
+            self._queue.task_done()
 
     async def enqueue_action(self, action: OutboundAction, *, source: str = "bridge") -> str:
         """Enqueue an outbound send_text / send_image / recall and wait for message_id receipt."""
@@ -244,6 +257,11 @@ class BridgeClient:
             return ""
 
         envelope = self.build_outbound_envelope(item.action)
+        proto = self.config_mgr.config.bridge.protocol
+        expect_receipt = bool(item.action.need_id or proto.always_send_need_id)
+        if not expect_receipt:
+            await self._ws.send(json.dumps(envelope, ensure_ascii=False))
+            return ""
         loop = asyncio.get_running_loop()
         receipt_fut: asyncio.Future[str] = loop.create_future()
         self._pending_receipts[item.action.echo] = receipt_fut

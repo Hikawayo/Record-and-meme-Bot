@@ -115,6 +115,10 @@ class CollectionService:
         raw_bytes: bytes | None = None,
         filename_hint: str = "",
         added_by: str = "",
+        content: str = "",
+        sender: str = "",
+        sender_name: str = "",
+        sent_at: int = 0,
     ) -> AddToCollectionResult:
         """Handle /添加合集 <名称或账号>: does NOT allocate a records.seq."""
         clean_target = target.strip()
@@ -171,6 +175,10 @@ class CollectionService:
             file_path=stored_path,
             kind=item_kind,
             added_by=added_by,
+            content=content if item_kind == "text" else "",
+            sender=sender,
+            sender_name=sender_name,
+            sent_at=sent_at,
         )
         refreshed = self.repo.get_collection(coll.id) or coll
         return AddToCollectionResult(collection=refreshed, item=item, created_new_collection=created_new)
@@ -261,5 +269,8 @@ class CollectionService:
                         zf.write(resolved, arcname=arcname)
                 elif item.kind == "text" and item.content:
                     zf.writestr(f"{idx:03d}_quote_{item.seq or item.id}.txt", item.content)
-        safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in coll.name) or f"collection_{coll.id}"
+        safe_name = "".join(
+            ch if ch not in ('/', '\\', ':', '*', '?', '"', '<', '>', '|', '\r', '\n', '\x00') else "_"
+            for ch in (coll.name or "").strip()
+        ).strip(" ._") or f"collection_{coll.id}"
         return f"{safe_name}.zip", buf.getvalue()
