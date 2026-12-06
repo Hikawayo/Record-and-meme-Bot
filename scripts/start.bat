@@ -43,9 +43,28 @@ if /i not "%CUR_HASH%"=="%OLD_HASH%" (
     )
     >"data\.deps_hash" echo %CUR_HASH%
 ) else (
-    echo [INFO] Dependencies unchanged (hash matched), skipping pip install.
+    echo [INFO] Dependencies unchanged ^(hash matched^), skipping pip install.
 )
 
-echo [INFO] Starting Record-and-meme-Bot...
-powershell -NoProfile -Command "$p = Start-Process -FilePath '%ROOT_DIR%\.venv\Scripts\python.exe' -ArgumentList '\"%ROOT_DIR%\app\main.py\"' -WorkingDirectory '%ROOT_DIR%' -PassThru; Set-Content -Path '%ROOT_DIR%\data\bot.pid' -Value $p.Id; Write-Host ('[OK] Started bot-core PID=' + $p.Id)"
+echo [INFO] Stopping any previous bot-core instance...
+if exist "data\bot.pid" (
+    set /p OLD_PID=<"data\bot.pid"
+    if not "!OLD_PID!"=="" taskkill /PID !OLD_PID! /T /F >nul 2>&1
+    del /f /q "data\bot.pid" >nul 2>&1
+)
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'app[\\/]main\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+
+set "PORT=8080"
+for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "$c = Get-Content -Raw 'data\config.toml' -ErrorAction SilentlyContinue; if ($c -match '(?ms)\[web_admin\].*?port\s*=\s*(\d+)') { $Matches[1] } else { '8080' }"`) do set "PORT=%%P"
+powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort %PORT% -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { $proc = Get-Process -Id $_ -ErrorAction SilentlyContinue; if ($proc -and $proc.ProcessName -like 'python*') { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } }"
+
+echo [INFO] Starting Record-and-meme-Bot on http://127.0.0.1:%PORT% ...
+echo [INFO] Keep this window open. Press Ctrl+C to stop.
+echo.
+
+".venv\Scripts\python.exe" "app\main.py"
+set "EXIT_CODE=%errorlevel%"
+echo.
+echo [INFO] Record-and-meme-Bot exited with code %EXIT_CODE%.
+pause
 endlocal
