@@ -235,8 +235,9 @@ class CardRenderer:
             scale = min(1.0, max_img_w / max(1, ew), max_img_h / max(1, eh))
             img_target_w = max(1, int(ew * scale))
             img_target_h = max(1, int(eh * scale))
-            bubble_w = img_target_w + 12
-            bubble_h = img_target_h + 12
+            # Image & GIF messages sit directly below the header without a speech bubble box
+            bubble_w = img_target_w
+            bubble_h = img_target_h
         else:
             content_text = record.content or "(空内容)"
             text_lines = self._wrap_text(probe_draw, content_text, font_body, max_content_w)
@@ -264,20 +265,19 @@ class CardRenderer:
             rx = pad_x + avatar_size + gap
             draw.text((rx, pad_y), header_line, fill=TEXT_META, font=font_header)
 
-            # Clean white chat bubble
-            bub_x1 = rx
-            bub_y1 = pad_y + header_h + header_gap
-            bub_x2 = rx + bubble_w
-            bub_y2 = bub_y1 + bubble_h
-            draw.rounded_rectangle(
-                (bub_x1, bub_y1, bub_x2, bub_y2),
-                radius=8,
-                fill=BUBBLE_BG,
-                outline=BUBBLE_BORDER,
-                width=1,
-            )
-
+            # Only pure-text quotes get a white speech bubble; image/GIF quotes sit directly on the chat canvas
             if embedded_img is None:
+                bub_x1 = rx
+                bub_y1 = pad_y + header_h + header_gap
+                bub_x2 = rx + bubble_w
+                bub_y2 = bub_y1 + bubble_h
+                draw.rounded_rectangle(
+                    (bub_x1, bub_y1, bub_x2, bub_y2),
+                    radius=8,
+                    fill=BUBBLE_BG,
+                    outline=BUBBLE_BORDER,
+                    width=1,
+                )
                 ty = bub_y1 + bubble_pad_y
                 for ln in text_lines:
                     draw.text((bub_x1 + bubble_pad_x, ty), ln, fill=TEXT_PRIMARY, font=font_body)
@@ -287,8 +287,13 @@ class CardRenderer:
 
         base_canvas = _build_base_canvas()
         rx = pad_x + avatar_size + gap
-        img_x = rx + 6
-        img_y = pad_y + header_h + header_gap + 6
+        img_x = rx
+        img_y = pad_y + header_h + header_gap
+
+        def _make_media_mask(tw: int, th: int, radius: int = 6) -> Image.Image:
+            mask = Image.new("L", (tw, th), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, tw - 1, th - 1), radius=radius, fill=255)
+            return mask
 
         def _resize_crisp(src: Image.Image, tw: int, th: int) -> Image.Image:
             resized = src.resize((tw, th), Image.Resampling.LANCZOS)
@@ -305,11 +310,15 @@ class CardRenderer:
             return resized
 
         if is_animated and frames:
+            media_mask = _make_media_mask(img_target_w, img_target_h)
             comp_frames: list[Image.Image] = []
             for fr in frames:
                 scaled = _resize_crisp(fr, img_target_w, img_target_h)
                 comp = base_canvas.copy()
-                comp.paste(scaled, (img_x, img_y), scaled)
+                # Combine image alpha with subtle rounded-corner mask
+                alpha = scaled.getchannel("A")
+                combined_mask = Image.composite(alpha, Image.new("L", (img_target_w, img_target_h), 0), media_mask)
+                comp.paste(scaled, (img_x, img_y), combined_mask)
                 comp_frames.append(comp.convert("RGB"))
 
             if cfg.animated_format == "webp":
@@ -347,8 +356,11 @@ class CardRenderer:
             return out_path
 
         if embedded_img is not None:
+            media_mask = _make_media_mask(img_target_w, img_target_h)
             scaled = _resize_crisp(embedded_img, img_target_w, img_target_h)
-            base_canvas.paste(scaled, (img_x, img_y), scaled)
+            alpha = scaled.getchannel("A")
+            combined_mask = Image.composite(alpha, Image.new("L", (img_target_w, img_target_h), 0), media_mask)
+            base_canvas.paste(scaled, (img_x, img_y), combined_mask)
 
         out_path = self.media_store.make_temp_output_path("card", ".png")
         base_canvas.convert("RGB").save(out_path, format="PNG")
