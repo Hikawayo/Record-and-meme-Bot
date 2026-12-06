@@ -10,8 +10,14 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from bot_core.web_admin.a2ui_builder import build_batch_confirm_a2ui, build_meme_playground_a2ui
+from bot_core.web_admin.http_utils import build_content_disposition
 
 router = APIRouter(prefix="/api/memes", tags=["memes"])
+
+MAX_BATCH_FILES = 20
+MAX_BATCH_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_BATCH_TEMPLATES = 80
+GUEST_RENDER_LIMIT_PER_MIN = 10
 
 
 class ToggleMemesRequest(BaseModel):
@@ -72,6 +78,7 @@ async def rebuild_all_previews(request: Request):
 
 @router.get("/batch/a2ui")
 async def get_batch_a2ui(request: Request, selected_count: int = 0):
+    request.app.state.auth.require_admin(request)
     rt = request.app.state.runtime
     members = rt.identity.list_member_groups()
     return build_batch_confirm_a2ui(selected_count=selected_count, members=members)
@@ -85,14 +92,21 @@ async def batch_generate_download(
     caption: str = Form(""),
     files: list[UploadFile] = File(default=[]),
 ):
+    request.app.state.auth.require_admin(request)
     rt = request.app.state.runtime
+    if len(files) > MAX_BATCH_FILES:
+        raise HTTPException(status_code=400, detail=f"单次最多上传 {MAX_BATCH_FILES} 张图片")
     try:
         keys = json.loads(keys_json) if keys_json else []
     except json.JSONDecodeError:
         keys = []
+    if isinstance(keys, list) and len(keys) > MAX_BATCH_TEMPLATES:
+        raise HTTPException(status_code=400, detail=f"单次批量生成上限为 {MAX_BATCH_TEMPLATES} 个模板")
     uploaded: list[tuple[str, bytes]] = []
     for f in files:
         content = await f.read()
+        if len(content) > MAX_BATCH_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="单张上传图片不能超过 10 MB")
         if content:
             uploaded.append((f.filename or "upload.png", content))
     texts = [caption.strip()] if caption.strip() else []
@@ -106,7 +120,7 @@ async def batch_generate_download(
     return Response(
         content=zip_bytes,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        headers={"Content-Disposition": build_content_disposition(fname, fallback="memes_batch.zip")},
     )
 
 
@@ -132,6 +146,11 @@ async def get_meme_a2ui_spec(request: Request, key: str):
 
 @router.post("/{key}/render")
 async def render_meme_playground(request: Request, key: str, body: RenderMemeRequest):
+    request.app.state.auth.check_guest_rate_limit(
+        request, "meme_render", limit=GUEST_RENDER_LIMIT_PER_MIN, window_seconds=60
+    )
+    if len(body.accounts) > 10 or len(body.texts) > 10:
+        raise HTTPException(status_code=400, detail="参数数量超出限制")
     rt = request.app.state.runtime
     tpl = rt.meme_service.get_template(key)
     if not tpl:

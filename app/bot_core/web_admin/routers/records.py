@@ -65,6 +65,12 @@ async def get_stats(request: Request):
     return rt.repo.get_stats()
 
 
+@router.get("/archive")
+async def get_records_archive(request: Request, period: str = "all"):
+    rt = request.app.state.runtime
+    return rt.repo.get_archive_summary(period=period)
+
+
 @router.get("/{seq}")
 async def get_record_detail(request: Request, seq: int):
     rt = request.app.state.runtime
@@ -128,4 +134,4 @@ async def set_group_remark(request: Request, body: GroupRemarkRequest):
 async def backfill_hashes(request: Request):
     request.app.state.auth.require_admin(request)
     rt = request.app.state.runtime
-    return rt.media_store.backfill_missing_hashes()
+    return await rt.media_store.backfill_missing_hashes_async()

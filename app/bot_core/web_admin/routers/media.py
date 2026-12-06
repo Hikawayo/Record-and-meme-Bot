@@ -42,7 +42,11 @@ async def serve_record_media(request: Request, seq: int, thumb: int = 0):
     rec = rt.repo.get_record(seq)
     if not rec or not rec.file_path:
         raise HTTPException(status_code=404, detail="图片不存在")
-    target = rt.media_store.get_thumbnail_path(rec.file_path) if thumb else rt.media_store.resolve_path(rec.file_path)
+    target = (
+        await rt.media_store.get_thumbnail_path_async(rec.file_path)
+        if thumb
+        else rt.media_store.resolve_path(rec.file_path)
+    )
     if not target or not target.exists():
         raise HTTPException(status_code=404, detail="图片文件缺失")
     return FileResponse(target)
@@ -64,7 +68,11 @@ async def serve_collection_item(request: Request, item_id: int, thumb: int = 0):
     item = rt.repo.get_collection_item(item_id)
     if not item or not item.file_path:
         raise HTTPException(status_code=404, detail="合集图片不存在")
-    target = rt.media_store.get_thumbnail_path(item.file_path) if thumb else rt.media_store.resolve_path(item.file_path)
+    target = (
+        await rt.media_store.get_thumbnail_path_async(item.file_path)
+        if thumb
+        else rt.media_store.resolve_path(item.file_path)
+    )
     if not target or not target.exists():
         raise HTTPException(status_code=404, detail="文件缺失")
     return FileResponse(target)

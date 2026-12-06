@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
+import asyncio
+
 from fastapi import APIRouter, Body, HTTPException, Request
+from pydantic import BaseModel
 
 from bot_core import __version__
 
@@ -51,3 +54,33 @@ async def proxy_bridge_ops(
         return await rt.bridge.call_ops(operation, extra_body=body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class StorageCleanupRequest(BaseModel):
+    clean_orphans: bool = False
+    clean_thumbnails: bool = False
+
+
+@router.get("/storage-audit")
+async def get_storage_audit(request: Request):
+    request.app.state.auth.require_admin(request)
+    rt = request.app.state.runtime
+    return await rt.media_store.audit_storage_async()
+
+
+@router.post("/storage-cleanup")
+async def run_storage_cleanup(request: Request, body: StorageCleanupRequest):
+    request.app.state.auth.require_admin(request)
+    rt = request.app.state.runtime
+    return await rt.media_store.cleanup_storage_async(
+        clean_orphans=body.clean_orphans,
+        clean_thumbnails=body.clean_thumbnails,
+    )
+
+
+@router.post("/db-backup")
+async def trigger_db_backup(request: Request):
+    request.app.state.auth.require_admin(request)
+    rt = request.app.state.runtime
+    dest = await asyncio.to_thread(rt.db.backup_database, "manual")
+    return {"ok": True, "filename": dest.name, "size": dest.stat().st_size}

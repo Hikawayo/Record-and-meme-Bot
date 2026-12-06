@@ -9,6 +9,15 @@ from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
+MAX_AVATAR_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _redacted_config_dump(cfg: Any) -> dict[str, Any]:
+    data = cfg.model_dump()
+    if isinstance(data.get("web_admin"), dict):
+        data["web_admin"]["admin_password"] = ""
+    return data
+
 
 class ConfigUpdateRequest(BaseModel):
     config: dict[str, Any]
@@ -27,7 +36,7 @@ async def get_settings(request: Request):
     request.app.state.auth.require_admin(request)
     rt = request.app.state.runtime
     return {
-        "config": rt.config_mgr.config.model_dump(),
+        "config": _redacted_config_dump(rt.config_mgr.config),
         "backups": rt.config_mgr.list_backups(),
         "paused": rt.bridge.paused,
         "members": rt.identity.list_member_groups(),
@@ -38,14 +47,21 @@ async def get_settings(request: Request):
 async def update_settings(request: Request, body: ConfigUpdateRequest):
     request.app.state.auth.require_admin(request)
     rt = request.app.state.runtime
+    patch = dict(body.config)
+    if isinstance(patch.get("web_admin"), dict):
+        wa_patch = dict(patch["web_admin"])
+        # Preserve existing admin_password unless explicitly changed to a non-empty value
+        if not str(wa_patch.get("admin_password") or "").strip():
+            wa_patch.pop("admin_password", None)
+        patch["web_admin"] = wa_patch
     try:
-        updated = rt.config_mgr.update(body.config, backup=True)
+        updated = rt.config_mgr.update(patch, backup=True)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"配置校验失败：{exc}") from exc
     await rt.meme_service.refresh_templates()
     return {
         "ok": True,
-        "config": updated.model_dump(),
+        "config": _redacted_config_dump(updated),
         "backups": rt.config_mgr.list_backups(),
     }
 
@@ -59,7 +75,7 @@ async def reload_config(request: Request):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await rt.meme_service.refresh_templates()
-    return {"ok": True, "config": cfg.model_dump()}
+    return {"ok": True, "config": _redacted_config_dump(cfg)}
 
 
 @router.post("/backup")
@@ -79,7 +95,7 @@ async def restore_config_backup(request: Request, body: RestoreBackupRequest):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await rt.meme_service.refresh_templates()
-    return {"ok": True, "config": cfg.model_dump(), "backups": rt.config_mgr.list_backups()}
+    return {"ok": True, "config": _redacted_config_dump(cfg), "backups": rt.config_mgr.list_backups()}
 
 
 @router.post("/service/pause")
@@ -120,6 +136,8 @@ async def upload_member_avatar(
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="请上传有效头像图片")
+    if len(raw) > MAX_AVATAR_BYTES:
+        raise HTTPException(status_code=413, detail="头像文件过大（上限 10 MB）")
     try:
         saved = rt.identity.save_member_avatar(
             account=account,

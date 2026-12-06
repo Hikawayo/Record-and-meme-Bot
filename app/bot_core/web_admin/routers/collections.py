@@ -6,7 +6,13 @@ from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from bot_core.web_admin.http_utils import build_content_disposition
+
 router = APIRouter(prefix="/api/collections", tags=["collections"])
+
+MAX_UPLOAD_FILES = 50
+MAX_UPLOAD_FILE_BYTES = 20 * 1024 * 1024  # 20 MB
+GUEST_ZIP_LIMIT_PER_MIN = 5
 
 
 class CreateCollectionRequest(BaseModel):
@@ -94,9 +100,13 @@ async def upload_collection_images(
 ):
     request.app.state.auth.require_admin(request)
     rt = request.app.state.runtime
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(status_code=400, detail=f"单次最多上传 {MAX_UPLOAD_FILES} 个文件")
     payloads: list[tuple[str, bytes]] = []
     for f in files:
         raw = await f.read()
+        if len(raw) > MAX_UPLOAD_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="单个文件不能超过 20 MB")
         if raw:
             payloads.append((f.filename or "upload.png", raw))
     if not payloads:
@@ -140,6 +150,9 @@ async def delete_alias(request: Request, coll_id: int, alias: str):
 
 @router.get("/{coll_id}/download")
 async def download_collection_zip(request: Request, coll_id: int):
+    request.app.state.auth.check_guest_rate_limit(
+        request, "collection_zip", limit=GUEST_ZIP_LIMIT_PER_MIN, window_seconds=60
+    )
     rt = request.app.state.runtime
     try:
         fname, data = rt.collection_service.build_collection_zip_bytes(coll_id)
@@ -148,5 +161,5 @@ async def download_collection_zip(request: Request, coll_id: int):
     return Response(
         content=data,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        headers={"Content-Disposition": build_content_disposition(fname, fallback=f"collection_{coll_id}.zip")},
     )
