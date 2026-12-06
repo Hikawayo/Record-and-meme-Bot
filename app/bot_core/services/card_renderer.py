@@ -156,12 +156,18 @@ class CardRenderer:
         record: RecordModel,
         *,
         original_image: bool = False,
+        fit_outbound: bool = False,
     ) -> Path:
         """Render a clean chat-bubble quote card under single-concurrency lock."""
         async with self._render_lock:
-            return await asyncio.to_thread(self._render_quote_card_sync, record, original_image)
+            return await asyncio.to_thread(self._render_quote_card_sync, record, original_image, fit_outbound)
 
-    def _render_quote_card_sync(self, record: RecordModel, original_image: bool = False) -> Path:
+    def _render_quote_card_sync(
+        self,
+        record: RecordModel,
+        original_image: bool = False,
+        fit_outbound: bool = False,
+    ) -> Path:
         cfg = self.config_mgr.config.card_renderer
         avatar_size = min(64, max(48, cfg.avatar_size))
         pad_x = 18
@@ -310,6 +316,20 @@ class CardRenderer:
 
         if is_animated and frames:
             media_mask = _make_media_mask(img_target_w, img_target_h)
+            # Determine optional single-pass outbound dimensions so animated cards are never quantized twice
+            out_w, out_h = canvas_w, canvas_h
+            out_scale = 1.0
+            if fit_outbound and not original_image:
+                media_cfg = self.config_mgr.config.media
+                max_ow = int(media_cfg.outbound_max_width or 0)
+                max_oh = int(media_cfg.outbound_max_height or 0)
+                sw = (max_ow / canvas_w) if (max_ow > 0 and canvas_w > max_ow) else 1.0
+                sh = (max_oh / canvas_h) if (max_oh > 0 and canvas_h > max_oh) else 1.0
+                out_scale = min(sw, sh)
+                if out_scale < 1.0:
+                    out_w = max(1, int(round(canvas_w * out_scale)))
+                    out_h = max(1, int(round(canvas_h * out_scale)))
+
             comp_frames: list[Image.Image] = []
             for fr in frames:
                 scaled = _resize_crisp(fr, img_target_w, img_target_h)
@@ -318,7 +338,14 @@ class CardRenderer:
                 alpha = scaled.getchannel("A")
                 combined_mask = Image.composite(alpha, Image.new("L", (img_target_w, img_target_h), 0), media_mask)
                 comp.paste(scaled, (img_x, img_y), combined_mask)
-                comp_frames.append(comp.convert("RGB"))
+                rgb = comp.convert("RGB")
+                if out_scale < 1.0:
+                    ratio = max(canvas_w / out_w, canvas_h / out_h)
+                    pct = 85 if ratio < 1.8 else 120
+                    rgb = rgb.resize((out_w, out_h), Image.Resampling.LANCZOS).filter(
+                        ImageFilter.UnsharpMask(radius=0.8, percent=pct, threshold=2)
+                    )
+                comp_frames.append(rgb)
 
             if cfg.animated_format == "webp":
                 # 24-bit TrueColor animated WebP: zero 256-color palette banding
@@ -378,11 +405,11 @@ class CardRenderer:
         rows = [
             ("引用记录", f"引用消息 + {synonyms}（可加「{cmds.pure_image_keyword}」只发原图）"),
             ("查询语录", f"{prefix}查询 <序号/关键词> [带头] [原图]"),
-            ("随机语录", f"{prefix}随机  |  {prefix}随机 <合集名或账号>"),
+            ("随机语录", f"{prefix}随机  |  {prefix}随机 <合集/成员/关键词>  |  {prefix}今日一典"),
             ("随机合集图", f"{custom_aliases}（仅抽 custom 合集）"),
             ("添加合集", f"引用消息 + {prefix}添加合集 <名称或账号>"),
-            ("排行榜", f"{prefix}排行榜 [条数]"),
-            ("生成表情", f"{prefix}表情 <词> [账号...] [文字]  或  {prefix}<表情词>"),
+            ("排行榜", f"{prefix}排行榜 [图片] [条数]"),
+            ("生成表情", f"{prefix}<表情词> [#序号] [账号...] [文字]  或  {prefix}表情 <词>"),
             ("随机/列表", f"{prefix}随机表情 [账号...] [文字]  |  {prefix}表情列表"),
             ("额度/管理", f"{prefix}查额度  |  {prefix}删除 <序号>（管理员）"),
         ]
@@ -410,5 +437,69 @@ class CardRenderer:
             y += row_h
 
         out_path = self.media_store.make_temp_output_path("help", ".png")
+        canvas.convert("RGB").save(out_path, format="PNG")
+        return out_path
+
+    async def render_leaderboard_card(
+        self,
+        *,
+        title: str,
+        top_recorded: list[tuple[str, str, int]],
+        top_recorders: list[tuple[str, str, int]],
+        top_hits: list[dict[str, object]],
+    ) -> Path:
+        async with self._render_lock:
+            return await asyncio.to_thread(
+                self._render_leaderboard_card_sync,
+                title,
+                top_recorded,
+                top_recorders,
+                top_hits,
+            )
+
+    def _render_leaderboard_card_sync(
+        self,
+        title: str,
+        top_recorded: list[tuple[str, str, int]],
+        top_recorders: list[tuple[str, str, int]],
+        top_hits: list[dict[str, object]],
+    ) -> Path:
+        w = 720
+        row_h = 34
+        sections = [
+            ("被记录最多", [f"{i}. {name} ({acct}) — {cnt} 条" for i, (acct, name, cnt) in enumerate(top_recorded, 1)] or ["暂无数据"]),
+            ("记录别人最多", [f"{i}. {name} ({acct}) — {cnt} 条" for i, (acct, name, cnt) in enumerate(top_recorders, 1)] or ["暂无数据"]),
+        ]
+        if top_hits:
+            hit_lines = []
+            for r in top_hits:
+                raw_c = str(r.get("content") or "")
+                snip = (raw_c[:20] + "…") if len(raw_c) > 20 else (raw_c or "[图片]")
+                hit_lines.append(f"#{r.get('seq')} {r.get('sender_name') or r.get('sender')} · {snip}（x{r.get('hit_count')}）")
+            sections.append(("热门含典量", hit_lines))
+
+        total_rows = sum(len(lines) + 1 for _, lines in sections)
+        h = 104 + total_rows * row_h + 28
+        canvas = Image.new("RGBA", (w, h), CHAT_BG)
+        draw = ImageDraw.Draw(canvas)
+        draw.rounded_rectangle((12, 12, w - 13, h - 13), radius=12, fill=BUBBLE_BG, outline=BUBBLE_BORDER, width=1)
+
+        font_title = self._load_font(23)
+        font_sec = self._load_font(17)
+        font_row = self._load_font(16)
+
+        draw.text((28, 26), title, fill=TEXT_PRIMARY, font=font_title)
+        draw.line((28, 68, w - 28, 68), fill=BUBBLE_BORDER, width=1)
+
+        y = 84
+        for sec_title, lines in sections:
+            draw.rounded_rectangle((28, y, 168, y + 28), radius=6, fill=HELP_CHIP_BG)
+            draw.text((40, y + 4), sec_title, fill=HELP_ACCENT, font=font_sec)
+            y += row_h
+            for ln in lines:
+                draw.text((38, y + 3), ln, fill=TEXT_PRIMARY, font=font_row)
+                y += row_h
+
+        out_path = self.media_store.make_temp_output_path("leaderboard", ".png")
         canvas.convert("RGB").save(out_path, format="PNG")
         return out_path

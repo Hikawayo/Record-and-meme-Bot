@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from typing import Any
 
@@ -253,6 +254,146 @@ class Repository:
                 if not ref_rec and not ref_ci:
                     orphans.append(fp)
             return orphans
+
+    def pick_random_record_for_accounts(self, accounts: list[str]) -> RecordModel | None:
+        """Pick any random quote record (text or image) belonging to an equivalence group."""
+        if not accounts:
+            return None
+        placeholders = ",".join("?" for _ in accounts)
+        with self.db.read() as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM records
+                WHERE LOWER(sender) IN ({placeholders})
+                ORDER BY RANDOM() LIMIT 1;
+                """,
+                [a.lower() for a in accounts],
+            ).fetchone()
+            return _row_to_record(row) if row else None
+
+    def pick_random_record_by_keyword(self, keyword: str) -> RecordModel | None:
+        """Pick a random quote record matching content, sender_name, or sender."""
+        kw = (keyword or "").strip()
+        if not kw:
+            return None
+        like = f"%{kw}%"
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM records
+                WHERE content LIKE ? OR sender_name LIKE ? OR sender LIKE ?
+                ORDER BY RANDOM() LIMIT 1;
+                """,
+                (like, like, like),
+            ).fetchone()
+            return _row_to_record(row) if row else None
+
+    def pick_daily_quote(self, chat_id: str, day_str: str) -> RecordModel | None:
+        """Deterministic daily quote seeded by (day_str + chat_id) across records table."""
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT seq FROM records ORDER BY seq ASC;").fetchall()
+            if not rows:
+                return None
+            digest = hashlib.sha256(f"{day_str}:{chat_id}".encode("utf-8")).digest()
+            idx = int.from_bytes(digest[:8], "big") % len(rows)
+            chosen_seq = int(rows[idx]["seq"])
+            row = conn.execute("SELECT * FROM records WHERE seq = ?;", (chosen_seq,)).fetchone()
+            return _row_to_record(row) if row else None
+
+    def list_referenced_file_paths(self) -> set[str]:
+        """Return all non-empty file_path values referenced by records or collection_items."""
+        paths: set[str] = set()
+        with self.db.read() as conn:
+            for row in conn.execute("SELECT file_path FROM records WHERE file_path != '';").fetchall():
+                paths.add(str(row["file_path"]))
+            for row in conn.execute("SELECT file_path FROM collection_items WHERE file_path != '';").fetchall():
+                paths.add(str(row["file_path"]))
+        return paths
+
+    def get_archive_summary(self, period: str = "all") -> dict[str, Any]:
+        """Build lightweight monthly/yearly/all-time group memory archive metrics."""
+        clean_period = (period or "all").strip()
+        where = ""
+        params: list[Any] = []
+        if clean_period and clean_period != "all":
+            where = "WHERE created_at LIKE ?"
+            params.append(f"{clean_period}%")
+
+        with self.db.read() as conn:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM records {where};", params).fetchone()[0])
+            text_cnt = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM records {where + ' AND' if where else 'WHERE'} kind = 'text';",
+                    params,
+                ).fetchone()[0]
+            )
+            img_cnt = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM records {where + ' AND' if where else 'WHERE'} kind = 'image';",
+                    params,
+                ).fetchone()[0]
+            )
+            total_hits = int(
+                conn.execute(
+                    f"SELECT COALESCE(SUM(COALESCE(hit_count, 1)), 0) FROM records {where};",
+                    params,
+                ).fetchone()[0]
+            )
+            recorded_rows = conn.execute(
+                f"""
+                SELECT sender, MAX(sender_name) AS name, COUNT(*) AS cnt
+                FROM records
+                {where + ' AND' if where else 'WHERE'} sender != ''
+                GROUP BY LOWER(sender)
+                ORDER BY cnt DESC
+                LIMIT 10;
+                """,
+                params,
+            ).fetchall()
+            recorder_rows = conn.execute(
+                f"""
+                SELECT recorder, MAX(recorder_name) AS name, COUNT(*) AS cnt
+                FROM records
+                {where + ' AND' if where else 'WHERE'} recorder != ''
+                GROUP BY LOWER(recorder)
+                ORDER BY cnt DESC
+                LIMIT 10;
+                """,
+                params,
+            ).fetchall()
+            top_hits_rows = conn.execute(
+                f"""
+                SELECT seq, sender, sender_name, kind, content, created_at, COALESCE(hit_count, 1) AS hit_count
+                FROM records
+                {where}
+                ORDER BY hit_count DESC, seq DESC
+                LIMIT 5;
+                """,
+                params,
+            ).fetchall()
+            month_rows = conn.execute(
+                """
+                SELECT SUBSTR(created_at, 1, 7) AS month, COUNT(*) AS cnt,
+                       COALESCE(SUM(COALESCE(hit_count, 1)), 0) AS hits
+                FROM records
+                WHERE LENGTH(created_at) >= 7
+                GROUP BY month
+                ORDER BY month DESC
+                LIMIT 12;
+                """
+            ).fetchall()
+            return {
+                "period": clean_period or "all",
+                "total_records": total,
+                "text_records": text_cnt,
+                "image_records": img_cnt,
+                "total_hits": total_hits,
+                "top_recorded": [dict(r) for r in recorded_rows],
+                "top_recorders": [dict(r) for r in recorder_rows],
+                "top_hits": [dict(r) for r in top_hits_rows],
+                "monthly_trend": [dict(r) for r in month_rows],
+                "available_months": [str(r["month"]) for r in month_rows],
+            }
 
     def get_random_text_quote_for_accounts(self, accounts: list[str]) -> RecordModel | None:
         """V1 micro-enhancement: pick random historical pure-text quote for equivalence group."""
@@ -602,15 +743,33 @@ class Repository:
         file_path: str = "",
         kind: str = "image",
         added_by: str = "",
+        content: str = "",
+        sender: str = "",
+        sender_name: str = "",
+        sent_at: int = 0,
     ) -> CollectionItemModel:
         kind_val = "text" if kind == "text" else "image"
         with self.db.transaction() as tx:
             cur = tx.execute(
                 """
-                INSERT INTO collection_items (coll_id, seq, file_path, kind, created_at, added_by)
-                VALUES (?, ?, ?, ?, ?, ?);
+                INSERT INTO collection_items (
+                    coll_id, seq, file_path, kind, created_at, added_by,
+                    content, sender, sender_name, sent_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
-                (coll_id, int(seq), file_path, kind_val, now_created_at(), added_by),
+                (
+                    coll_id,
+                    int(seq),
+                    file_path,
+                    kind_val,
+                    now_created_at(),
+                    added_by,
+                    content,
+                    sender,
+                    sender_name,
+                    int(sent_at or 0),
+                ),
             )
             item_id = int(cur.lastrowid)
         item = self.get_collection_item(item_id)
@@ -621,11 +780,11 @@ class Repository:
         with self.db.read() as conn:
             row = conn.execute(
                 """
-                SELECT ci.*,
-                       COALESCE(r.content, '') AS content,
-                       COALESCE(r.sender, '') AS sender,
-                       COALESCE(r.sender_name, '') AS sender_name,
-                       COALESCE(r.sent_at, 0) AS sent_at,
+                SELECT ci.id, ci.coll_id, ci.seq, ci.file_path, ci.kind, ci.created_at, ci.added_by,
+                       COALESCE(NULLIF(r.content, ''), ci.content, '') AS content,
+                       COALESCE(NULLIF(r.sender, ''), ci.sender, '') AS sender,
+                       COALESCE(NULLIF(r.sender_name, ''), ci.sender_name, '') AS sender_name,
+                       CASE WHEN COALESCE(r.sent_at, 0) > 0 THEN r.sent_at ELSE COALESCE(ci.sent_at, 0) END AS sent_at,
                        COALESCE(r.no_card, 0) AS no_card
                 FROM collection_items ci
                 LEFT JOIN records r ON ci.seq > 0 AND r.seq = ci.seq
@@ -641,11 +800,11 @@ class Repository:
         with self.db.read() as conn:
             rows = conn.execute(
                 """
-                SELECT ci.*,
-                       COALESCE(r.content, '') AS content,
-                       COALESCE(r.sender, '') AS sender,
-                       COALESCE(r.sender_name, '') AS sender_name,
-                       COALESCE(r.sent_at, 0) AS sent_at,
+                SELECT ci.id, ci.coll_id, ci.seq, ci.file_path, ci.kind, ci.created_at, ci.added_by,
+                       COALESCE(NULLIF(r.content, ''), ci.content, '') AS content,
+                       COALESCE(NULLIF(r.sender, ''), ci.sender, '') AS sender,
+                       COALESCE(NULLIF(r.sender_name, ''), ci.sender_name, '') AS sender_name,
+                       CASE WHEN COALESCE(r.sent_at, 0) > 0 THEN r.sent_at ELSE COALESCE(ci.sent_at, 0) END AS sent_at,
                        COALESCE(r.no_card, 0) AS no_card
                 FROM collection_items ci
                 LEFT JOIN records r ON ci.seq > 0 AND r.seq = ci.seq
