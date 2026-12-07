@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import random
 import sqlite3
+import time
 from typing import Any
 
 from bot_core.models import (
@@ -243,9 +245,24 @@ class Repository:
             ).fetchall()
             candidate_paths.update(r["file_path"] for r in hash_rows if r["file_path"])
 
+            ci_rows = tx.execute(
+                f"SELECT id FROM collection_items WHERE seq IN ({placeholders});",
+                unique_seqs,
+            ).fetchall()
+            ci_ids = [str(r["id"]) for r in ci_rows]
             tx.execute(f"DELETE FROM collection_items WHERE seq IN ({placeholders});", unique_seqs)
             tx.execute(f"DELETE FROM image_hashes WHERE seq IN ({placeholders});", unique_seqs)
             tx.execute(f"DELETE FROM records WHERE seq IN ({placeholders});", unique_seqs)
+            tx.execute(
+                f"DELETE FROM draw_history WHERE item_type = 'record' AND item_id IN ({placeholders});",
+                [str(s) for s in unique_seqs],
+            )
+            if ci_ids:
+                ci_ph = ",".join("?" for _ in ci_ids)
+                tx.execute(
+                    f"DELETE FROM draw_history WHERE item_type IN ('collection_item', 'person_item') AND item_id IN ({ci_ph});",
+                    ci_ids,
+                )
 
             orphans: list[str] = []
             for fp in candidate_paths:
@@ -255,38 +272,66 @@ class Repository:
                     orphans.append(fp)
             return orphans
 
-    def pick_random_record_for_accounts(self, accounts: list[str]) -> RecordModel | None:
-        """Pick any random quote record (text or image) belonging to an equivalence group."""
+    def pick_random_record_for_accounts(
+        self,
+        accounts: list[str],
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> RecordModel | None:
+        """Pick a weighted anti-repeat random quote record belonging to an equivalence group."""
         if not accounts:
             return None
         placeholders = ",".join("?" for _ in accounts)
         with self.db.read() as conn:
-            row = conn.execute(
-                f"""
-                SELECT * FROM records
-                WHERE LOWER(sender) IN ({placeholders})
-                ORDER BY RANDOM() LIMIT 1;
-                """,
+            rows = conn.execute(
+                f"SELECT seq FROM records WHERE LOWER(sender) IN ({placeholders});",
                 [a.lower() for a in accounts],
-            ).fetchone()
-            return _row_to_record(row) if row else None
+            ).fetchall()
+        candidates = [("record", str(int(r["seq"]))) for r in rows]
+        picked = self.pick_weighted_candidate(
+            candidates,
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
+        if not picked:
+            return None
+        return self.get_record(int(picked[1]))
 
-    def pick_random_record_by_keyword(self, keyword: str) -> RecordModel | None:
-        """Pick a random quote record matching content, sender_name, or sender."""
+    def pick_random_record_by_keyword(
+        self,
+        keyword: str,
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> RecordModel | None:
+        """Pick a weighted anti-repeat random quote record matching content, sender_name, or sender."""
         kw = (keyword or "").strip()
         if not kw:
             return None
         like = f"%{kw}%"
         with self.db.read() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM records
-                WHERE content LIKE ? OR sender_name LIKE ? OR sender LIKE ?
-                ORDER BY RANDOM() LIMIT 1;
-                """,
+            rows = conn.execute(
+                "SELECT seq FROM records WHERE content LIKE ? OR sender_name LIKE ? OR sender LIKE ?;",
                 (like, like, like),
-            ).fetchone()
-            return _row_to_record(row) if row else None
+            ).fetchall()
+        candidates = [("record", str(int(r["seq"]))) for r in rows]
+        picked = self.pick_weighted_candidate(
+            candidates,
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
+        if not picked:
+            return None
+        return self.get_record(int(picked[1]))
 
     def pick_daily_quote(self, chat_id: str, day_str: str) -> RecordModel | None:
         """Deterministic daily quote seeded by (day_str + chat_id) across records table."""
@@ -719,10 +764,17 @@ class Repository:
         """Delete a collection and its items/aliases; return orphaned upload file paths."""
         with self.db.transaction() as tx:
             rows = tx.execute(
-                "SELECT file_path FROM collection_items WHERE coll_id = ? AND seq = 0 AND file_path != '';",
+                "SELECT id, file_path, seq FROM collection_items WHERE coll_id = ?;",
                 (coll_id,),
             ).fetchall()
-            candidate_paths = {r["file_path"] for r in rows}
+            candidate_paths = {r["file_path"] for r in rows if int(r["seq"] or 0) == 0 and r["file_path"]}
+            ci_ids = [str(r["id"]) for r in rows]
+            if ci_ids:
+                ci_ph = ",".join("?" for _ in ci_ids)
+                tx.execute(
+                    f"DELETE FROM draw_history WHERE item_type IN ('collection_item', 'person_item') AND item_id IN ({ci_ph});",
+                    ci_ids,
+                )
             tx.execute("DELETE FROM collection_items WHERE coll_id = ?;", (coll_id,))
             tx.execute("DELETE FROM collection_aliases WHERE coll_id = ?;", (coll_id,))
             tx.execute("DELETE FROM collections WHERE id = ?;", (coll_id,))
@@ -856,71 +908,204 @@ class Repository:
                 (coll_id, alias.strip()),
             )
 
-    # HARD-ISOLATED RANDOM POOLS (Spec Section 2.1)
+    # WEIGHTED ANTI-REPEAT DRAW ENGINE & HARD-ISOLATED RANDOM POOLS (Spec Section 2.1)
 
-    def pick_random_quote_pool(self) -> tuple[str, RecordModel | CollectionItemModel] | None:
-        """HARD ISOLATION: picks ONLY from records or 'person' collections, NEVER 'custom'."""
+    def pick_weighted_candidate(
+        self,
+        candidates: list[tuple[str, str]],
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+        now_ts: float | None = None,
+    ) -> tuple[str, str] | None:
+        """Pick one candidate using per-chat hard recent cooldown + unseen/staleness weighting.
+
+        - Never-drawn items (draw_count == 0) receive `unseen_weight` (default 4.0).
+        - Previously drawn items decay by frequency `1 / (1 + 0.5 * draw_count)` and
+          gradually recover weight over `staleness_days` (up to 3x base).
+        - Up to `min(avoid_recent, len(candidates) - 1)` most recently drawn items within
+          the current candidate pool are excluded so small pools cycle without immediate repeats.
+        """
+        unique_candidates: list[tuple[str, str]] = list(dict.fromkeys(candidates))
+        if not unique_candidates:
+            return None
+
+        norm_chat = (chat_id or "").strip()
+        now = float(now_ts) if now_ts is not None else time.time()
+
+        if len(unique_candidates) == 1:
+            chosen = unique_candidates[0]
+            self._record_draw_hit(norm_chat, chosen[0], chosen[1], now)
+            return chosen
+
+        item_types = sorted({t for t, _ in unique_candidates})
+        type_ph = ",".join("?" for _ in item_types)
+        history: dict[tuple[str, str], tuple[int, float]] = {}
         with self.db.read() as conn:
-            rec_count = int(conn.execute("SELECT COUNT(*) FROM records;").fetchone()[0])
-            person_standalone_count = int(
-                conn.execute(
-                    """
-                    SELECT COUNT(*) FROM collection_items ci
-                    JOIN collections c ON c.id = ci.coll_id
-                    WHERE c.kind = 'person' AND (ci.seq IS NULL OR ci.seq = 0);
-                    """
-                ).fetchone()[0]
-            )
-            total = rec_count + person_standalone_count
-            if total == 0:
-                return None
+            rows = conn.execute(
+                f"""
+                SELECT item_type, item_id, draw_count, last_drawn_ts
+                FROM draw_history
+                WHERE chat_id = ? AND item_type IN ({type_ph});
+                """,
+                [norm_chat, *item_types],
+            ).fetchall()
+            for r in rows:
+                history[(str(r["item_type"]), str(r["item_id"]))] = (
+                    int(r["draw_count"] or 0),
+                    float(r["last_drawn_ts"] or 0.0),
+                )
 
-            # Weighted uniform selection across records + standalone person collection items
+        effective_avoid = min(max(0, int(avoid_recent)), len(unique_candidates) - 1)
+        recent_set: set[tuple[str, str]] = set()
+        if effective_avoid > 0:
+            drawn_in_pool = [
+                (history[c][1], c)
+                for c in unique_candidates
+                if c in history and history[c][1] > 0
+            ]
+            drawn_in_pool.sort(key=lambda pair: pair[0], reverse=True)
+            recent_set = {c for _, c in drawn_in_pool[:effective_avoid]}
+
+        eligible = [c for c in unique_candidates if c not in recent_set] or unique_candidates
+
+        base_unseen = max(0.1, float(unseen_weight))
+        stale_unit = max(0.1, float(staleness_days))
+        weights: list[float] = []
+        for cand in eligible:
+            count, last_ts = history.get(cand, (0, 0.0))
+            if count <= 0:
+                weights.append(base_unseen)
+            else:
+                elapsed_days = max(0.0, (now - last_ts) / 86400.0)
+                recency_boost = 1.0 + min(2.0, elapsed_days / stale_unit)
+                freq_decay = 1.0 / (1.0 + 0.5 * count)
+                weights.append(max(0.05, freq_decay * recency_boost))
+
+        chosen = random.choices(eligible, weights=weights, k=1)[0]
+        self._record_draw_hit(norm_chat, chosen[0], chosen[1], now)
+        return chosen
+
+    def _record_draw_hit(self, chat_id: str, item_type: str, item_id: str, now_ts: float) -> None:
+        with self.db.transaction() as tx:
+            tx.execute(
+                """
+                INSERT INTO draw_history (chat_id, item_type, item_id, draw_count, last_drawn_ts)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(chat_id, item_type, item_id) DO UPDATE SET
+                    draw_count = draw_history.draw_count + 1,
+                    last_drawn_ts = excluded.last_drawn_ts;
+                """,
+                (chat_id, item_type, item_id, float(now_ts)),
+            )
+
+    def get_draw_stats(self, chat_id: str, item_type: str, item_id: str) -> tuple[int, float]:
+        """Return (draw_count, last_drawn_ts) for a specific item in a chat."""
+        with self.db.read() as conn:
             row = conn.execute(
                 """
-                SELECT src, item_id FROM (
-                    SELECT 'record' AS src, seq AS item_id FROM records
-                    UNION ALL
-                    SELECT 'person_item' AS src, ci.id AS item_id
-                    FROM collection_items ci
-                    JOIN collections c ON c.id = ci.coll_id
-                    WHERE c.kind = 'person' AND (ci.seq IS NULL OR ci.seq = 0)
-                ) ORDER BY RANDOM() LIMIT 1;
-                """
+                SELECT draw_count, last_drawn_ts FROM draw_history
+                WHERE chat_id = ? AND item_type = ? AND item_id = ?;
+                """,
+                ((chat_id or "").strip(), item_type, str(item_id)),
             ).fetchone()
             if not row:
-                return None
-            if row["src"] == "record":
-                rec = self.get_record(int(row["item_id"]))
-                return ("record", rec) if rec else None
-            item = self.get_collection_item(int(row["item_id"]))
-            return ("person_item", item) if item else None
+                return (0, 0.0)
+            return (int(row["draw_count"] or 0), float(row["last_drawn_ts"] or 0.0))
 
-    def pick_random_custom_pool(self) -> CollectionItemModel | None:
+    def pick_random_quote_pool(
+        self,
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> tuple[str, RecordModel | CollectionItemModel] | None:
+        """HARD ISOLATION: picks ONLY from records or 'person' collections, NEVER 'custom'."""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT 'record' AS src, CAST(seq AS TEXT) AS item_id FROM records
+                UNION ALL
+                SELECT 'person_item' AS src, CAST(ci.id AS TEXT) AS item_id
+                FROM collection_items ci
+                JOIN collections c ON c.id = ci.coll_id
+                WHERE c.kind = 'person' AND (ci.seq IS NULL OR ci.seq = 0);
+                """
+            ).fetchall()
+        candidates = [(str(r["src"]), str(r["item_id"])) for r in rows]
+        picked = self.pick_weighted_candidate(
+            candidates,
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
+        if not picked:
+            return None
+        if picked[0] == "record":
+            rec = self.get_record(int(picked[1]))
+            return ("record", rec) if rec else None
+        item = self.get_collection_item(int(picked[1]))
+        return ("person_item", item) if item else None
+
+    def pick_random_custom_pool(
+        self,
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> CollectionItemModel | None:
         """HARD ISOLATION: picks ONLY from 'custom' collections, NEVER records or 'person'."""
         with self.db.read() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT ci.id
                 FROM collection_items ci
                 JOIN collections c ON c.id = ci.coll_id
-                WHERE c.kind = 'custom'
-                ORDER BY RANDOM() LIMIT 1;
+                WHERE c.kind = 'custom';
                 """
-            ).fetchone()
-            if not row:
-                return None
-            return self.get_collection_item(int(row["id"]))
+            ).fetchall()
+        candidates = [("collection_item", str(int(r["id"]))) for r in rows]
+        picked = self.pick_weighted_candidate(
+            candidates,
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
+        if not picked:
+            return None
+        return self.get_collection_item(int(picked[1]))
 
-    def pick_random_from_collection(self, coll_id: int) -> CollectionItemModel | None:
+    def pick_random_from_collection(
+        self,
+        coll_id: int,
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> CollectionItemModel | None:
         with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT id FROM collection_items WHERE coll_id = ? ORDER BY RANDOM() LIMIT 1;",
+            rows = conn.execute(
+                "SELECT id FROM collection_items WHERE coll_id = ?;",
                 (coll_id,),
-            ).fetchone()
-            if not row:
-                return None
-            return self.get_collection_item(int(row["id"]))
+            ).fetchall()
+        candidates = [("collection_item", str(int(r["id"]))) for r in rows]
+        picked = self.pick_weighted_candidate(
+            candidates,
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
+        if not picked:
+            return None
+        return self.get_collection_item(int(picked[1]))
 
     @staticmethod
     def _row_to_collection_item(row: sqlite3.Row) -> CollectionItemModel:
