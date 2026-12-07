@@ -469,9 +469,18 @@ class CommandRouter:
         final_card = await self.media_store.fit_outbound_image_async(card, exempt=is_custom_exempt)
         await self.bridge.send_image(chat_id, str(final_card), source=source, meta={"coll_id": item.coll_id})
 
+    def _random_draw_kwargs(self, chat_id: str) -> dict[str, Any]:
+        cmd_cfg = self.config_mgr.config.commands
+        return {
+            "chat_id": chat_id,
+            "avoid_recent": cmd_cfg.random_avoid_recent_window,
+            "unseen_weight": cmd_cfg.random_unseen_weight,
+            "staleness_days": cmd_cfg.random_staleness_days,
+        }
+
     async def _cmd_random_quote_pool(self, event: BridgeEvent, *, source: str) -> dict[str, Any]:
         """HARD ISOLATION: /随机 draws strictly from records + person collections."""
-        picked = self.collection_service.random_quote_pool()
+        picked = self.collection_service.random_quote_pool(**self._random_draw_kwargs(event.chat_id))
         if not picked:
             await self.bridge.send_text(event.chat_id, "语录池暂无内容。", source=source)
             return {"handled": True, "command": "random_quote", "status": "empty"}
@@ -495,8 +504,9 @@ class CommandRouter:
 
     async def _cmd_random_collection(self, event: BridgeEvent, target: str, *, source: str) -> dict[str, Any]:
         clean_target = target.strip()
+        draw_kw = self._random_draw_kwargs(event.chat_id)
         if self.governance.is_group_allowed_for_collections(event.chat_id):
-            found = self.collection_service.random_from_collection(clean_target)
+            found = self.collection_service.random_from_collection(clean_target, **draw_kw)
             if found:
                 coll, item = found
                 if not item:
@@ -511,13 +521,13 @@ class CommandRouter:
         # 1) Known member equivalence group -> random record by member
         if self.identity.is_known_account(clean_target):
             members = self.identity.get_group_members(clean_target)
-            rec = self.repo.pick_random_record_for_accounts(members)
+            rec = self.repo.pick_random_record_for_accounts(members, **draw_kw)
             if rec:
                 await self._send_record_output(event.chat_id, rec, source=source)
                 return {"handled": True, "command": "random_member_fallback", "seq": rec.seq}
 
         # 2) Keyword search across records
-        rec_kw = self.repo.pick_random_record_by_keyword(clean_target)
+        rec_kw = self.repo.pick_random_record_by_keyword(clean_target, **draw_kw)
         if rec_kw:
             await self._send_record_output(event.chat_id, rec_kw, source=source)
             return {"handled": True, "command": "random_keyword_fallback", "seq": rec_kw.seq}
@@ -530,7 +540,7 @@ class CommandRouter:
         if not self.governance.is_group_allowed_for_collections(event.chat_id):
             await self.bridge.send_text(event.chat_id, "当前群未开启合集功能。", source=source)
             return {"handled": True, "command": "random_custom", "status": "forbidden"}
-        item = self.collection_service.random_custom_pool()
+        item = self.collection_service.random_custom_pool(**self._random_draw_kwargs(event.chat_id))
         if not item:
             await self.bridge.send_text(event.chat_id, "自定义合集池暂无图片。", source=source)
             return {"handled": True, "command": "random_custom", "status": "empty"}
@@ -747,7 +757,7 @@ class CommandRouter:
         return {"handled": True, "command": "meme", "meme_key": tpl.key}
 
     async def _cmd_random_meme(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
-        tpl = self.meme_service.pick_random_template()
+        tpl = self.meme_service.pick_random_template(chat_id=event.chat_id)
         if not tpl:
             await self.bridge.send_text(event.chat_id, "暂无可用表情模板。", source=source)
             return {"handled": True, "command": "random_meme", "status": "empty"}
