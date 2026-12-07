@@ -637,7 +637,7 @@ class MediaStore:
     ) -> Path:
         """Apply unified outbound max_width / max_height compression to the ENTIRE outgoing image.
 
-        Preserves aspect ratio, applies crisp Lanczos + calibrated UnsharpMask for text legibility,
+        Preserves aspect ratio using pure high-quality Lanczos resampling (no aggressive sharpening halos),
         and preserves multi-frame animation for GIF/WebP (high-fidelity per-frame Octree GIF or 24-bit WebP).
         """
         path = Path(source_path)
@@ -668,9 +668,6 @@ class MediaStore:
 
                 tw = max(1, int(round(orig_w * scale)))
                 th = max(1, int(round(orig_h * scale)))
-                ratio = max(orig_w / tw, orig_h / th)
-                pct = 85 if ratio < 1.8 else 120
-
                 def _has_alpha(im: Image.Image) -> bool:
                     if im.mode not in ("RGBA", "LA", "PA"):
                         return False
@@ -681,9 +678,8 @@ class MediaStore:
                     rgba = src.convert("RGBA")
                     resized = rgba.resize((tw, th), Image.Resampling.LANCZOS)
                     if _has_alpha(resized):
-                        # Keep clean RGBA without RGB-only UnsharpMask to avoid dark edge halos on transparent stickers
                         return resized
-                    return resized.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.8, percent=pct, threshold=2))
+                    return resized.convert("RGB")
 
                 def _quantize_gif_frame(fr: Image.Image, transparent: bool) -> Image.Image:
                     if not transparent:
