@@ -100,6 +100,10 @@ class CommandsSection(BaseModel):
     custom_pool_aliases: list[str] = Field(default_factory=lambda: ["随机图片", "随机照片"])
     leaderboard_default_limit: int = 10
     leaderboard_show_hits: bool = True
+    # Weighted anti-repeat random draw settings
+    random_avoid_recent_window: int = 10
+    random_unseen_weight: float = 4.0
+    random_staleness_days: float = 7.0
 
 
 class IdentityRule(BaseModel):

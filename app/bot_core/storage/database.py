@@ -13,7 +13,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 LEGACY_TABLES = ("records", "collections", "collection_items", "collection_aliases", "image_hashes")
 
@@ -136,6 +136,9 @@ class Database:
                 if user_version < 2:
                     self._migrate_to_v2(tx)
                     tx.execute("PRAGMA user_version = 2;")
+                if user_version < 3:
+                    self._migrate_to_v3(tx)
+                    tx.execute("PRAGMA user_version = 3;")
 
     def _ensure_base_tables(self, conn: sqlite3.Connection) -> None:
         """Ensure all 5 legacy-compatible tables and auxiliary metadata tables exist."""
@@ -227,6 +230,18 @@ class Database:
             );
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS draw_history (
+                chat_id TEXT NOT NULL DEFAULT '',
+                item_type TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                draw_count INTEGER NOT NULL DEFAULT 0,
+                last_drawn_ts REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, item_type, item_id)
+            );
+            """
+        )
 
     def _migrate_to_v1(self, conn: sqlite3.Connection) -> None:
         """Idempotent lossless incremental migration from v0 legacy DB to v1."""
@@ -268,6 +283,12 @@ class Database:
             conn.execute("ALTER TABLE collection_items ADD COLUMN sender_name TEXT DEFAULT '';")
         if "sent_at" not in ci_cols:
             conn.execute("ALTER TABLE collection_items ADD COLUMN sent_at INTEGER DEFAULT 0;")
+
+    def _migrate_to_v3(self, conn: sqlite3.Connection) -> None:
+        """Idempotent lossless migration v2 -> v3: add draw_history index for weighted anti-repeat draws."""
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_draw_history_chat_ts ON draw_history(chat_id, last_drawn_ts DESC);"
+        )
 
     def get_schema_version(self) -> int:
         with self.read() as conn:
