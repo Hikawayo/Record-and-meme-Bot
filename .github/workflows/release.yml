@@ -39,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -83,9 +85,23 @@ jobs:
           name: Record-and-meme-Bot-Release-ZIP
           path: ${{ env.ZIP_NAME }}
 
+      - name: Generate release notes from tag annotation
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          NOTES=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")
+          if [ -z "$(echo "$NOTES" | tr -d '[:space:]')" ]; then
+            PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+            if [ -n "$PREV_TAG" ]; then
+              NOTES=$(git log --pretty=format:"- %s (%h)" "${PREV_TAG}..${GITHUB_REF_NAME}")
+            else
+              NOTES=$(git log -n 20 --pretty=format:"- %s (%h)")
+            fi
+          fi
+          printf '%s\n' "$NOTES" > release_notes.md
+
       - name: Publish GitHub Release on version tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.ZIP_NAME }}
-          generate_release_notes: true
+          body_path: release_notes.md
