@@ -150,8 +150,8 @@ hd_size_ratio = 1.25
 # 相似但未触发高清替换时的处理：warn_skip（仅提示疑似相似不重复入库）或 warn_save
 similar_action = "warn_skip"
 # 出口整图最大宽度与最大高度（像素，0 表示不限制；作用于发出的语录卡与表情包，帮助卡片恒豁免）
-outbound_max_width = 320
-outbound_max_height = 360
+outbound_max_width = 480
+outbound_max_height = 560
 # 自定义合集（custom，如 /随机图片）是否豁免出口压缩（默认 true 不压缩）
 exempt_custom_collections = true
 

@@ -146,8 +146,8 @@ class MediaSection(BaseModel):
     hd_size_ratio: float = 1.25
     similar_action: Literal["warn_skip", "warn_save"] = "warn_skip"
     # Unified outbound image compression limits (0 = unlimited). Applies to quote cards & memes.
-    outbound_max_width: int = 320
-    outbound_max_height: int = 360
+    outbound_max_width: int = 480
+    outbound_max_height: int = 560
     # Exempt custom collections (e.g. /随机图片) from outbound image compression by default
     exempt_custom_collections: bool = True
 

@@ -302,17 +302,7 @@ class CardRenderer:
             return mask
 
         def _resize_crisp(src: Image.Image, tw: int, th: int) -> Image.Image:
-            resized = src.resize((tw, th), Image.Resampling.LANCZOS)
-            # Skip RGB-only UnsharpMask when image has transparency to prevent dark edge halos
-            if resized.mode == "RGBA" and resized.getchannel("A").getextrema()[0] < 255:
-                return resized
-            # When downscaling significantly, apply subtle edge-aware UnsharpMask so text stays crisp at 200-250px
-            if tw < src.width or th < src.height:
-                ratio = max(src.width / max(1, tw), src.height / max(1, th))
-                pct = 90 if ratio < 1.8 else 125
-                rgb = resized.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.8, percent=pct, threshold=2))
-                return rgb.convert("RGBA")
-            return resized
+            return src.resize((tw, th), Image.Resampling.LANCZOS)
 
         if is_animated and frames:
             media_mask = _make_media_mask(img_target_w, img_target_h)
@@ -340,11 +330,7 @@ class CardRenderer:
                 comp.paste(scaled, (img_x, img_y), combined_mask)
                 rgb = comp.convert("RGB")
                 if out_scale < 1.0:
-                    ratio = max(canvas_w / out_w, canvas_h / out_h)
-                    pct = 85 if ratio < 1.8 else 120
-                    rgb = rgb.resize((out_w, out_h), Image.Resampling.LANCZOS).filter(
-                        ImageFilter.UnsharpMask(radius=0.8, percent=pct, threshold=2)
-                    )
+                    rgb = rgb.resize((out_w, out_h), Image.Resampling.LANCZOS)
                 comp_frames.append(rgb)
 
             if cfg.animated_format == "webp":
