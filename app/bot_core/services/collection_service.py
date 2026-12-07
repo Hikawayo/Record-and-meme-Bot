@@ -234,19 +234,57 @@ class CollectionService:
     # Hard-Isolated Random Pools (Spec Section 2.1)
     # ------------------------------------------------------------------
 
-    def random_quote_pool(self) -> tuple[str, RecordModel | CollectionItemModel] | None:
+    def random_quote_pool(
+        self,
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> tuple[str, RecordModel | CollectionItemModel] | None:
         """HARD ISOLATION: ONLY draws from records or person collections, NEVER custom collections."""
-        return self.repo.pick_random_quote_pool()
+        return self.repo.pick_random_quote_pool(
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
 
-    def random_custom_pool(self) -> CollectionItemModel | None:
+    def random_custom_pool(
+        self,
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> CollectionItemModel | None:
         """HARD ISOLATION: ONLY draws from custom collections, NEVER records or person collections."""
-        return self.repo.pick_random_custom_pool()
+        return self.repo.pick_random_custom_pool(
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
 
-    def random_from_collection(self, query: str) -> tuple[CollectionModel, CollectionItemModel | None] | None:
+    def random_from_collection(
+        self,
+        query: str,
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> tuple[CollectionModel, CollectionItemModel | None] | None:
         coll = self.find_collection(query)
         if not coll:
             return None
-        item = self.repo.pick_random_from_collection(coll.id)
+        item = self.repo.pick_random_from_collection(
+            coll.id,
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
         return coll, item
 
     # ------------------------------------------------------------------
