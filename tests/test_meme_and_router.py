@@ -188,3 +188,42 @@ def test_bridge_protocol_envelope_mapping_and_web_api_security(isolated_runtime)
         assert body["version"] == "1.0"
         assert body["rootId"] == "root_row"
         assert "dataModel" in body and "components" in body
+
+
+@pytest.mark.asyncio
+async def test_zero_text_meme_guard_and_direct_exact_only_matching(isolated_runtime):
+    rt = isolated_runtime
+    await rt.start()
+    try:
+        petpet = rt.meme_service.get_template("petpet")
+        assert petpet is not None and petpet.max_texts == 0
+
+        # 1. Zero-text template must never populate texts (prevents meme-generator-rs code 551)
+        parsed = rt.meme_service.parse_arguments(petpet, "u001 这是一段多余闲聊文字")
+        assert parsed.accounts == ["u001"]
+        assert parsed.texts == []
+        assert parsed.ignored_texts == ["这是一段多余闲聊文字"]
+        assert rt.meme_service.autofill_missing_texts(petpet, ["误传文字"], ["u001"]) == []
+
+        # 2. Direct /<word> must NOT fuzzy-match substring keywords (e.g. /举牌测试)
+        fuzzy_direct = await rt.simulator.send_virtual_message(sender_id="u002", text="/举牌测试 哈哈")
+        assert fuzzy_direct["dispatch"]["handled"] is False
+
+        # 3. Direct /<0-text meme> with trailing unparsed chat text must stay silent (no error broadcast, no quota spent)
+        quota_before = rt.governance.get_meme_quota("u002").remaining
+        false_chat = await rt.simulator.send_virtual_message(
+            sender_id="u002",
+            text="/摸 明天几点开会呀",
+            image_bytes=make_test_png(64, 64, seed=4),
+            image_filename="reply.png",
+        )
+        assert false_chat["dispatch"]["handled"] is False
+        assert false_chat["dispatch"]["reason"] == "direct_meme_unexpected_text_silent"
+        assert rt.governance.get_meme_quota("u002").remaining == quota_before
+
+        # 4. Explicit /表情 摸 u001 多余文字 succeeds cleanly with empty texts
+        explicit_ok = await rt.simulator.send_virtual_message(sender_id="u002", text="/表情 摸 u001 多余文字")
+        assert explicit_ok["dispatch"]["command"] == "meme"
+        assert explicit_ok["dispatch"]["meme_key"] == "petpet"
+    finally:
+        await rt.stop()

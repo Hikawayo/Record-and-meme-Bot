@@ -124,7 +124,7 @@ class CommandRouter:
             or cmd_lower in ("help", "帮助", "表情列表", "表情list")
             or (cmd_lower in custom_aliases and not rest)
         )
-        if not known_builtin and self.meme_service.match_template(cmd) is None:
+        if not known_builtin and self.meme_service.match_template(cmd, exact_only=True) is None:
             return {"handled": False, "reason": "unmatched_direct_meme_silent"}
 
         if source != "simulator" and not self.governance.check_group_cooldown(event.chat_id):
@@ -691,10 +691,30 @@ class CommandRouter:
         raw_args: str,
         *,
         source: str,
+        direct: bool = False,
     ) -> dict[str, Any]:
         tpl = self.meme_service.get_template(tpl_key)
         if not tpl or not tpl.enabled:
             return {"handled": False, "reason": "meme_unavailable"}
+
+        # Optional quote linkage: e.g. /举牌 #42 or /入典 #42 injects record sender avatar + text/image
+        linked_record: RecordModel | None = None
+        cleaned_args = raw_args
+        seq_match = re.search(r"(?:^|\s)#(\d+)(?=\s|$)", raw_args)
+        if seq_match:
+            linked_seq = int(seq_match.group(1))
+            linked_record = self.repo.get_record(linked_seq)
+            if linked_record is None:
+                await self.bridge.send_text(event.chat_id, f"未找到语录 #{linked_seq}。", source=source)
+                return {"handled": True, "command": "meme", "status": "quote_not_found"}
+            cleaned_args = (raw_args[: seq_match.start()] + " " + raw_args[seq_match.end() :]).strip()
+
+        at_ids = [seg.user_id for seg in event.at_segments() if seg.user_id]
+        parsed = self.meme_service.parse_arguments(tpl, cleaned_args, at_user_ids=at_ids)
+
+        # Direct /<word> guard: if a 0-text template receives extra unparsed chat text, stay silent to avoid false triggers
+        if direct and tpl.max_texts <= 0 and parsed.ignored_texts:
+            return {"handled": False, "reason": "direct_meme_unexpected_text_silent"}
 
         quota, quota_token = self.governance.reserve_meme_quota(event.sender.user_id)
         if quota_token is None:
@@ -706,22 +726,6 @@ class CommandRouter:
             )
             return {"handled": True, "command": "meme", "status": "quota_exceeded"}
 
-        # Optional quote linkage: e.g. /举牌 #42 or /入典 #42 injects record sender avatar + text/image
-        linked_record: RecordModel | None = None
-        cleaned_args = raw_args
-        seq_match = re.search(r"(?:^|\s)#(\d+)(?=\s|$)", raw_args)
-        if seq_match:
-            linked_seq = int(seq_match.group(1))
-            linked_record = self.repo.get_record(linked_seq)
-            if linked_record is None:
-                self.governance.refund_meme_quota(event.sender.user_id, quota_token)
-                await self.bridge.send_text(event.chat_id, f"未找到语录 #{linked_seq}。", source=source)
-                return {"handled": True, "command": "meme", "status": "quote_not_found"}
-            cleaned_args = (raw_args[: seq_match.start()] + " " + raw_args[seq_match.end() :]).strip()
-
-        at_ids = [seg.user_id for seg in event.at_segments() if seg.user_id]
-        parsed = self.meme_service.parse_arguments(tpl, cleaned_args, at_user_ids=at_ids)
-
         # Optional image attached in current message or reply_to
         extra_images: list[bytes] = []
         for seg in event.image_segments():
@@ -732,7 +736,7 @@ class CommandRouter:
         if linked_record is not None:
             if linked_record.sender and linked_record.sender not in parsed.accounts:
                 parsed.accounts = [linked_record.sender, *parsed.accounts]
-            if linked_record.kind == "text" and linked_record.content.strip() and not parsed.texts:
+            if tpl.max_texts > 0 and linked_record.kind == "text" and linked_record.content.strip() and not parsed.texts:
                 parsed.texts = [linked_record.content.strip()]
             elif linked_record.kind == "image" and linked_record.file_path and not extra_images:
                 resolved_rec = self.media_store.resolve_path(linked_record.file_path)
@@ -781,8 +785,8 @@ class CommandRouter:
         return await self._execute_meme(event, tpl.key, args, source=source)
 
     async def _cmd_direct_meme(self, event: BridgeEvent, word: str, rest: str, *, source: str) -> dict[str, Any]:
-        """Direct /<meme_word> invocation: strictly silent when unmatched to avoid chat noise."""
-        tpl = self.meme_service.match_template(word)
+        """Direct /<meme_word> invocation: strictly exact-match & silent when unmatched to avoid chat noise."""
+        tpl = self.meme_service.match_template(word, exact_only=True)
         if not tpl:
             return {"handled": False, "reason": "unmatched_direct_meme_silent"}
-        return await self._execute_meme(event, tpl.key, rest, source=source)
+        return await self._execute_meme(event, tpl.key, rest, source=source, direct=True)

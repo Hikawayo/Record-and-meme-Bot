@@ -33,6 +33,7 @@ class ParsedMemeArgs:
     accounts: list[str] = field(default_factory=list)
     texts: list[str] = field(default_factory=list)
     options: dict[str, Any] = field(default_factory=dict)
+    ignored_texts: list[str] = field(default_factory=list)
 
 
 def _build_mock_templates() -> list[MemeTemplateInfo]:
@@ -508,7 +509,13 @@ class MemeService:
     # Template Matching (Spec Section 2.1: exact first, 1-char exact only)
     # ------------------------------------------------------------------
 
-    def match_template(self, query: str, *, allow_disabled: bool = False) -> MemeTemplateInfo | None:
+    def match_template(
+        self,
+        query: str,
+        *,
+        allow_disabled: bool = False,
+        exact_only: bool = False,
+    ) -> MemeTemplateInfo | None:
         q = (query or "").strip().lower()
         if not q:
             return None
@@ -521,8 +528,8 @@ class MemeService:
             if tpl.key.lower() == q or any(kw.lower() == q for kw in tpl.keywords):
                 return tpl
 
-        # Single-character query ONLY accepts exact match!
-        if len(q) <= 1:
+        # Direct /<word> mode and single-character queries ONLY accept exact match!
+        if exact_only or len(q) <= 1:
             return None
 
         # Pass 2: Relevance scoring (prefix > substring > tag)
@@ -647,11 +654,14 @@ class MemeService:
 
         if remaining:
             joined = " ".join(remaining).strip()
-            if tpl.max_texts > 1 and ("/" in joined or "|" in joined):
+            if tpl.max_texts <= 0:
+                if joined:
+                    result.ignored_texts = [joined]
+            elif tpl.max_texts > 1 and ("/" in joined or "|" in joined):
                 sep = "|" if "|" in joined else "/"
                 parts = [p.strip() for p in joined.split(sep) if p.strip()]
                 result.texts = parts[: tpl.max_texts]
-            else:
+            elif joined:
                 result.texts = [joined]
 
         return result
@@ -714,10 +724,12 @@ class MemeService:
         target_accounts: list[str],
     ) -> list[str]:
         """V1 micro-enhancement: if template expects text and user omitted it, pull random text quote from target account."""
-        out = list(texts)
+        if tpl.max_texts <= 0:
+            return []
+        out = list(texts)[: tpl.max_texts]
         needed = max(tpl.min_texts, 1 if (tpl.max_texts > 0 and not out and tpl.default_texts) else 0)
         if not self.config_mgr.config.meme_engine.autofill_quote_text or len(out) >= needed:
-            return out
+            return out[: tpl.max_texts]
 
         for acct in target_accounts:
             if len(out) >= needed:
@@ -735,7 +747,7 @@ class MemeService:
             else:
                 out.append("...")
             idx += 1
-        return out
+        return out[: tpl.max_texts]
 
     async def render_meme(
         self,
