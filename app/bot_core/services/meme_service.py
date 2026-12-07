@@ -548,14 +548,23 @@ class MemeService:
                 best = (score, tpl)
         return best[1] if best else None
 
-    def pick_random_template(self) -> MemeTemplateInfo | None:
+    def pick_random_template(self, *, chat_id: str = "") -> MemeTemplateInfo | None:
         enabled = self.list_templates(only_enabled=True)
         if not enabled:
             return None
-        avoid_n = max(0, self.config_mgr.config.meme_engine.random_avoid_recent)
-        recent = set(list(self._recent_random)[-avoid_n:]) if avoid_n > 0 else set()
-        candidates = [t for t in enabled if t.key not in recent] or enabled
-        chosen = random.choice(candidates)
+        cfg = self.config_mgr.config
+        avoid_n = max(0, cfg.meme_engine.random_avoid_recent)
+        picked = self.repo.pick_weighted_candidate(
+            [("meme_template", t.key) for t in enabled],
+            chat_id=chat_id,
+            avoid_recent=avoid_n,
+            unseen_weight=cfg.commands.random_unseen_weight,
+            staleness_days=cfg.commands.random_staleness_days,
+        )
+        if not picked:
+            return None
+        by_key = {t.key: t for t in enabled}
+        chosen = by_key.get(picked[1]) or enabled[0]
         self._recent_random.append(chosen.key)
         return chosen
 
