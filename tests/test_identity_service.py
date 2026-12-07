@@ -50,3 +50,114 @@ def test_configurable_regex_normalization_wid_merging_and_hd_avatar(isolated_run
     img = rt.identity.load_avatar_image("A00123", size=128)
     assert img is not None
     assert img.size == (128, 128)
+
+
+def _make_solid_jpeg(size: int, rgb: tuple[int, int, int]) -> bytes:
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (size, size), rgb).save(buf, format="JPEG", quality=95)
+    return buf.getvalue()
+
+
+def test_remote_live_avatar_candidate_order_zero_byte_fallback_and_local_persist(isolated_runtime, monkeypatch):
+    import httpx
+
+    rt = isolated_runtime
+    data_dir = rt.config_mgr.data_dir
+
+    # Put a larger old local avatar (512x512 red) to prove live remote avatar (128x128 blue) takes precedence
+    old_local = data_dir / "avatars" / "00123.png"
+    old_local.write_bytes(make_test_png(512, 512, seed=9))
+    old_meme = data_dir / "meme_avatars" / "a00123.meme.png"
+    old_meme.write_bytes(make_test_png(256, 256, seed=8))
+    rt.identity.rebuild_index()
+
+    fresh_blue_jpg = _make_solid_jpeg(128, (20, 80, 220))
+    prefixed_green_jpg = _make_solid_jpeg(128, (30, 190, 70))
+    two_letter_yellow_jpg = _make_solid_jpeg(128, (230, 200, 20))
+
+    requested_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, content: bytes):
+            self.status_code = status_code
+            self.content = content
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str):
+            requested_urls.append(url)
+            if url.endswith("/avatar/00123/0"):
+                return _FakeResp(200, fresh_blue_jpg)
+            if url.endswith("/avatar/ab12345/0"):
+                return _FakeResp(200, two_letter_yellow_jpg)
+            # For b00999: stripped stem 00999 returns HTTP 200 + 0 bytes; prefixed b00999 succeeds
+            if url.endswith("/avatar/00999/0"):
+                return _FakeResp(200, b"")
+            if url.endswith("/avatar/b00999/0"):
+                return _FakeResp(200, prefixed_green_jpg)
+            # For missing account: HTTP 200 + 0 bytes
+            return _FakeResp(200, b"")
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    # 1. Configure remote URL template
+    rt.config_mgr.config.identity.remote_avatar_url_template = "http://127.0.0.1:9000/avatar/{wid}/0"
+    rt.config_mgr.config.identity.remote_avatar_persist_local = True
+
+    # 2. Numeric ID with leading zeros: a00123 -> tries 00123 first, gets blue JPEG, cleans stale local files
+    img1 = rt.identity.load_avatar_image("A00123", size=64)
+    assert img1 is not None
+    assert img1.size == (64, 64)
+    r, g, b, _ = img1.getpixel((32, 32))
+    assert b > 180 and r < 60
+    assert requested_urls[-1].endswith("/avatar/00123/0")
+    assert not old_local.exists()
+    assert not old_meme.exists()
+    assert (data_dir / "avatars" / "00123.jpg").exists()
+
+    # 3. 2-letter-prefixed ID with leading surname letter: cab12345 -> tries ab12345 first
+    requested_urls.clear()
+    img2 = rt.identity.load_avatar_image("cab12345", size=64)
+    assert img2 is not None
+    assert requested_urls == ["http://127.0.0.1:9000/avatar/ab12345/0"]
+
+    # 4. Zero-byte miss on stripped stem 00999 falls back to prefixed b00999
+    requested_urls.clear()
+    img3 = rt.identity.load_avatar_image("b00999", size=64)
+    assert img3 is not None
+    r3, g3, b3, _ = img3.getpixel((32, 32))
+    assert g3 > 150 and r3 < 80
+    assert requested_urls == [
+        "http://127.0.0.1:9000/avatar/00999/0",
+        "http://127.0.0.1:9000/avatar/b00999/0",
+    ]
+
+    # 5. All candidates returning 0 bytes falls back to local avatar if available
+    fallback_local = data_dir / "avatars" / "77777.png"
+    fallback_local.write_bytes(make_test_png(64, 64, seed=3))
+    rt.identity.rebuild_index()
+    requested_urls.clear()
+    img4 = rt.identity.load_avatar_image("c77777", size=64)
+    assert img4 is not None
+    assert requested_urls == [
+        "http://127.0.0.1:9000/avatar/77777/0",
+        "http://127.0.0.1:9000/avatar/c77777/0",
+    ]
+
+    # 6. Empty template disables remote calls completely
+    rt.config_mgr.config.identity.remote_avatar_url_template = ""
+    requested_urls.clear()
+    img5 = rt.identity.load_avatar_image("c77777", size=64)
+    assert img5 is not None
+    assert requested_urls == []

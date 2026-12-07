@@ -765,7 +765,7 @@ class MemeService:
         for acct in accts:
             if len(image_payloads) >= max(1, tpl.max_images):
                 break
-            avatar_img = self.identity.load_avatar_image(acct, size=256)
+            avatar_img = await asyncio.to_thread(self.identity.load_avatar_image, acct, 256)
             if avatar_img is None:
                 avatar_img = self._make_fallback_avatar(acct, 256)
             buf = io.BytesIO()
@@ -776,7 +776,7 @@ class MemeService:
         # Ensure min_images satisfied (fill with fallback sender or generic avatar)
         while len(image_payloads) < tpl.min_images:
             acct = fallback_sender or f"user_{len(image_payloads) + 1}"
-            avatar_img = self.identity.load_avatar_image(acct, size=256) or self._make_fallback_avatar(acct, 256)
+            avatar_img = (await asyncio.to_thread(self.identity.load_avatar_image, acct, 256)) or self._make_fallback_avatar(acct, 256)
             buf = io.BytesIO()
             avatar_img.save(buf, format="PNG")
             disp = self.identity.get_display_name(acct, fallback=acct)

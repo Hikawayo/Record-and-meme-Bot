@@ -9,7 +9,9 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
+import httpx
 from PIL import Image, ImageOps
 
 from bot_core.config import ConfigManager
@@ -289,21 +291,180 @@ class IdentityService:
         )
         return best.path
 
-    def load_avatar_image(self, account: str, size: int = 128) -> Image.Image | None:
-        """Load best avatar for equivalence group and resize cleanly with Lanczos."""
+    @staticmethod
+    def _is_safe_account_segment(acct: str) -> bool:
+        return bool(
+            acct
+            and acct not in (".", "..")
+            and "/" not in acct
+            and "\\" not in acct
+            and "\x00" not in acct
+            and ".." not in acct
+            and Path(acct).name == acct
+        )
+
+    @staticmethod
+    def _decode_and_resize_avatar(src: Path | BytesIO, size: int) -> Image.Image:
+        with Image.open(src) as img:
+            rgba = ImageOps.exif_transpose(img).convert("RGBA")
+            w, h = rgba.size
+            if w != h:
+                side = min(w, h)
+                left = (w - side) // 2
+                top = (h - side) // 2
+                rgba = rgba.crop((left, top, left + side, top + side))
+            return rgba.resize((size, size), Image.Resampling.LANCZOS)
+
+    def get_remote_avatar_candidates(self, account: str) -> list[str]:
+        """Build ordered remote avatar IDs: explicit wids -> normalized stem -> canonical -> raw/prefixed fallbacks."""
+        acct = self.clean_account(account)
+        if not acct:
+            return []
+        stem = self.normalize_stem(acct)
+        root = self.resolve_canonical(acct)
+        grp = self._groups.get(root)
+
+        ordered: list[str] = []
+        seen: set[str] = set()
+
+        def _push(val: str) -> None:
+            cand = (val or "").strip()
+            if not cand or cand in seen:
+                return
+            if any(ch in cand for ch in ("/", "\\", "\x00", "?", "#")) or ".." in cand:
+                return
+            seen.add(cand)
+            ordered.append(cand)
+
+        if grp and grp.wids:
+            for wid in sorted(grp.wids):
+                _push(wid)
+        _push(stem)
+        _push(root)
+        _push(acct)
+        if grp and grp.members:
+            for member in sorted(grp.members, key=lambda m: (len(m), m)):
+                _push(member)
+        return ordered
+
+    def fetch_remote_avatar_bytes(self, account: str) -> tuple[bytes, str] | None:
+        """Fetch latest avatar bytes from configured remote URL template, trying candidates in order."""
+        cfg = self.config_mgr.config.identity
+        template = (cfg.remote_avatar_url_template or "").strip()
+        if not template:
+            return None
+        candidates = self.get_remote_avatar_candidates(account)
+        if not candidates:
+            return None
+
+        timeout = max(0.2, float(cfg.remote_avatar_timeout_seconds or 1.5))
+        try:
+            with httpx.Client(timeout=timeout, follow_redirects=True, trust_env=False) as client:
+                for cand in candidates:
+                    encoded = quote(cand, safe="")
+                    try:
+                        url = template.format(wid=encoded, id=encoded, account=encoded)
+                    except (KeyError, ValueError, IndexError):
+                        logger.warning("Invalid remote_avatar_url_template: %s", template)
+                        return None
+                    try:
+                        resp = client.get(url)
+                    except httpx.HTTPError as exc:
+                        logger.debug("Remote avatar request failed for %s (%s): %s", account, cand, exc)
+                        return None
+                    if resp.status_code != 200 or not resp.content:
+                        continue
+                    try:
+                        with Image.open(BytesIO(resp.content)) as img:
+                            img.load()
+                            fmt = (img.format or "JPEG").lower()
+                    except Exception:
+                        logger.debug("Remote avatar response for %s (%s) is not a valid image", account, cand)
+                        continue
+                    ext = ".jpg" if fmt == "jpeg" else f".{fmt}"
+                    if ext not in IMAGE_EXTENSIONS:
+                        ext = ".jpg"
+                    return resp.content, ext
+        except Exception as exc:
+            logger.debug("Unexpected error fetching remote avatar for %s: %s", account, exc)
+        return None
+
+    def _persist_remote_avatar_if_changed(self, account: str, raw_bytes: bytes, ext: str) -> None:
+        """Persist fetched remote avatar locally only when bytes changed, cleaning stale group variants."""
+        best = self.find_best_avatar_path(account)
+        if best and best.exists():
+            try:
+                if best.read_bytes() == raw_bytes:
+                    return
+            except OSError:
+                pass
+
+        target_acct = self.resolve_canonical(account) or self.clean_account(account)
+        if not self._is_safe_account_segment(target_acct):
+            return
+
+        data_dir = self.config_mgr.data_dir
+        avatars_dir = data_dir / "avatars"
+        avatars_dir.mkdir(parents=True, exist_ok=True)
+        dest = (avatars_dir / f"{target_acct}{ext}").resolve()
+        dest.relative_to(avatars_dir.resolve())
+        tmp = (avatars_dir / f".{target_acct}.remote.tmp").resolve()
+        tmp.relative_to(avatars_dir.resolve())
+        tmp.write_bytes(raw_bytes)
+        tmp.replace(dest)
+
+        group_members = set(self.get_group_members(account))
+        group_members.add(target_acct)
+
+        for existing in avatars_dir.iterdir():
+            if (
+                existing.is_file()
+                and existing.suffix.lower() in IMAGE_EXTENSIONS
+                and self.clean_account(existing.stem) in group_members
+                and existing.resolve() != dest
+            ):
+                existing.unlink(missing_ok=True)
+
+        meme_dir = data_dir / "meme_avatars"
+        if meme_dir.exists():
+            for existing in meme_dir.iterdir():
+                if not existing.is_file() or existing.suffix.lower() not in IMAGE_EXTENSIONS:
+                    continue
+                stem = existing.stem
+                if stem.lower().endswith(".meme"):
+                    stem = stem[: -len(".meme")]
+                if self.clean_account(stem) in group_members:
+                    existing.unlink(missing_ok=True)
+
+        self.rebuild_index()
+
+    def load_avatar_image(
+        self,
+        account: str,
+        size: int = 128,
+        *,
+        refresh_remote: bool = True,
+    ) -> Image.Image | None:
+        """Load latest avatar (live remote fetch if configured, else best local avatar) and resize with Lanczos."""
+        if refresh_remote:
+            fetched = self.fetch_remote_avatar_bytes(account)
+            if fetched is not None:
+                raw_bytes, ext = fetched
+                if self.config_mgr.config.identity.remote_avatar_persist_local:
+                    try:
+                        self._persist_remote_avatar_if_changed(account, raw_bytes, ext)
+                    except Exception:
+                        logger.debug("Failed to persist remote avatar for %s", account, exc_info=True)
+                try:
+                    return self._decode_and_resize_avatar(BytesIO(raw_bytes), size)
+                except Exception:
+                    logger.exception("Failed to decode remote avatar for %s", account)
+
         path = self.find_best_avatar_path(account)
         if not path:
             return None
         try:
-            with Image.open(path) as img:
-                rgba = ImageOps.exif_transpose(img).convert("RGBA")
-                w, h = rgba.size
-                if w != h:
-                    side = min(w, h)
-                    left = (w - side) // 2
-                    top = (h - side) // 2
-                    rgba = rgba.crop((left, top, left + side, top + side))
-                return rgba.resize((size, size), Image.Resampling.LANCZOS)
+            return self._decode_and_resize_avatar(path, size)
         except Exception:
             logger.exception("Failed to load avatar %s", path)
             return None

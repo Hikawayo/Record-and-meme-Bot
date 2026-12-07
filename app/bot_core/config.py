@@ -114,6 +114,9 @@ class IdentityRule(BaseModel):
 
 class IdentitySection(BaseModel):
     normalize_lowercase: bool = True
+    remote_avatar_url_template: str = ""
+    remote_avatar_timeout_seconds: float = 1.5
+    remote_avatar_persist_local: bool = True
     rules: list[IdentityRule] = Field(
         default_factory=lambda: [
             IdentityRule(

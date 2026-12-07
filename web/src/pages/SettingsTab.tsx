@@ -57,6 +57,9 @@ interface ConfigData {
   };
   identity: {
     normalize_lowercase: boolean;
+    remote_avatar_url_template: string;
+    remote_avatar_timeout_seconds: number;
+    remote_avatar_persist_local: boolean;
     rules: IdentityRule[];
   };
   media: {
@@ -701,9 +704,56 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
         </div>
       </div>
 
-      {/* Configurable Identity Regex Pipeline */}
+      {/* Configurable Identity Regex Pipeline & Remote Avatar */}
       <div className="c-card a2ui-col">
-        <div className="toolbar" style={{ marginBottom: 0 }}>
+        <strong style={{ color: 'var(--ink-deep)' }}>远端实时头像拉取（留空则仅使用本地头像）</strong>
+        <div style={{ display: 'grid', gridTemplateColumns: '2fr 0.7fr auto', gap: 10, alignItems: 'end' }}>
+          <div className="field-group">
+            <label>URL 模板（支持 {'{wid}'} 占位符）</label>
+            <input
+              className="c-input"
+              value={cfg.identity.remote_avatar_url_template || ''}
+              placeholder="例如 http://127.0.0.1:9000/avatar/{wid}/0"
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  identity: { ...cfg.identity, remote_avatar_url_template: e.target.value },
+                })
+              }
+            />
+          </div>
+          <div className="field-group">
+            <label>超时（秒）</label>
+            <input
+              className="c-input"
+              type="number"
+              step="0.1"
+              min="0.2"
+              value={cfg.identity.remote_avatar_timeout_seconds ?? 1.5}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  identity: { ...cfg.identity, remote_avatar_timeout_seconds: Number(e.target.value) || 1.5 },
+                })
+              }
+            />
+          </div>
+          <label className="c-check" style={{ paddingBottom: 8 }}>
+            <input
+              type="checkbox"
+              checked={cfg.identity.remote_avatar_persist_local ?? true}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  identity: { ...cfg.identity, remote_avatar_persist_local: e.target.checked },
+                })
+              }
+            />
+            <span>同步落盘本地兜底</span>
+          </label>
+        </div>
+
+        <div className="toolbar" style={{ marginBottom: 0, marginTop: 6 }}>
           <strong style={{ color: 'var(--ink-deep)' }}>账号归一化正则管线 (identity.rules)</strong>
           <div className="spacer" />
           <button

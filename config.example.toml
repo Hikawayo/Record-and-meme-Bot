@@ -116,6 +116,13 @@ leaderboard_show_hits = true
 [identity]
 # 是否开启账号归一化正则管线
 normalize_lowercase = true
+# 可选：远端实时头像拉取 URL 模板（支持 {wid} / {id} / {account} 占位符；留空则仅使用本地头像）
+# 示例（请将真实地址写在被 .gitignore 忽略的 data/config.toml 中）："http://127.0.0.1:9000/avatar/{wid}/0"
+remote_avatar_url_template = ""
+# 远端头像拉取超时（秒，超时或返回空内容时自动回退本地头像）
+remote_avatar_timeout_seconds = 1.5
+# 拉取到最新远端头像后，若内容有变化是否同步落盘到本地 avatars/ 作为兜底与后台预览
+remote_avatar_persist_local = true
 
 # 可配置账号基干提取正则管线（按顺序命中第一条即返回第 1 捕获组）
 # 公开示例仅展示通用格式，实际私有规则请在 data/config.toml 中自行维护
