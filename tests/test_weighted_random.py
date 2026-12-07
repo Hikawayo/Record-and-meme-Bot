@@ -192,3 +192,42 @@ def test_meme_template_weighted_anti_repeat(tmp_path: Path) -> None:
             assert repo.get_draw_stats("g_meme", "meme_template", k)[0] == 1
     finally:
         db.close()
+
+
+def test_random_meme_command_announces_template_name(isolated_runtime, monkeypatch) -> None:
+    """/随机表情 sends the generated meme image and follows up with '随机到了这个：<表情名>'."""
+    from bot_core.models import BridgeEvent, EventSegment, EventSender
+
+    rt = isolated_runtime
+    rt.config_mgr.config.meme_engine.mock_mode = "always"
+    asyncio.run(rt.meme_service.refresh_templates())
+    captured: list[tuple[str, str]] = []
+
+    async def _fake_send_image(chat_id: str, file_path: str, **kwargs):
+        captured.append(("send_image", file_path))
+        return "img_id"
+
+    async def _fake_send_text(chat_id: str, text: str, **kwargs):
+        captured.append(("send_text", text))
+        return "txt_id"
+
+    monkeypatch.setattr(rt.bridge, "send_image", _fake_send_image)
+    monkeypatch.setattr(rt.bridge, "send_text", _fake_send_text)
+
+    ev = BridgeEvent(
+        event_type="message",
+        message_id="m_rand_meme_1",
+        chat_id="g_rand",
+        sender=EventSender(user_id="u001", nickname="Tester"),
+        segments=[EventSegment(type="text", text="/随机表情")],
+    )
+    res = asyncio.run(rt.router.handle_event(ev, source="simulator"))
+    assert res["handled"] is True
+    assert res.get("meme_key")
+    tpl = rt.meme_service.get_template(res["meme_key"])
+    assert tpl is not None
+    expected_name = tpl.keywords[0] if tpl.keywords else tpl.key
+
+    assert len(captured) == 2
+    assert captured[0][0] == "send_image"
+    assert captured[1] == ("send_text", f"随机到了这个：{expected_name}")

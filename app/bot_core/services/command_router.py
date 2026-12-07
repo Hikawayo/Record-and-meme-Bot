@@ -761,7 +761,11 @@ class CommandRouter:
         if not tpl:
             await self.bridge.send_text(event.chat_id, "暂无可用表情模板。", source=source)
             return {"handled": True, "command": "random_meme", "status": "empty"}
-        return await self._execute_meme(event, tpl.key, rest, source=source)
+        res = await self._execute_meme(event, tpl.key, rest, source=source)
+        if res.get("meme_key"):
+            meme_name = tpl.keywords[0] if tpl.keywords else tpl.key
+            await self.bridge.send_text(event.chat_id, f"随机到了这个：{meme_name}", source=source)
+        return res
 
     async def _cmd_explicit_meme(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
         parts = rest.split(maxsplit=1)
