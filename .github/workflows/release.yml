@@ -33,14 +33,85 @@ jobs:
       - name: Run pytest suite
         run: pytest -v
 
+  auto_tag:
+    name: Auto-bump Version & Tag on main
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.bump.outputs.should_release }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version & create tag
+        id: bump
+        run: |
+          LAST_TAG=$(git describe --tags --abbrev=0 --match "v*" 2>/dev/null || echo "v0.0.0")
+          RANGE="${LAST_TAG}..HEAD"
+          if [ "$LAST_TAG" = "v0.0.0" ]; then
+            RANGE="HEAD"
+          fi
+
+          COMMITS=$(git log --format="%s" "$RANGE")
+          if [ -z "$COMMITS" ]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BUMP="none"
+          if git log --format="%s%n%b" "$RANGE" | grep -qE '(^BREAKING CHANGE:|^[a-zA-Z]+(\([^)]+\))?!:)'; then
+            BUMP="major"
+          elif echo "$COMMITS" | grep -qE '^feat(\([^)]+\))?:'; then
+            BUMP="minor"
+          elif echo "$COMMITS" | grep -qE '^fix(\([^)]+\))?:'; then
+            BUMP="patch"
+          fi
+
+          if [ "$BUMP" = "none" ]; then
+            echo "No feat/fix commits since $LAST_TAG; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          VER="${LAST_TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+          MAJOR=${MAJOR:-0}
+          MINOR=${MINOR:-0}
+          PATCH=${PATCH:-0}
+
+          case "$BUMP" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH + 1)) ;;
+          esac
+
+          NEW_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          NOTES=$(git log --grep='^feat\|^fix' --pretty=format:"- %s (%h)" "$RANGE")
+          if [ -z "$NOTES" ]; then
+            NOTES=$(git log --pretty=format:"- %s (%h)" "$RANGE")
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEW_TAG" -m "$NOTES"
+          git push origin "$NEW_TAG"
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEW_TAG}" >> "$GITHUB_OUTPUT"
+
   package:
     name: Build Web UI & Release ZIP
-    needs: verify
+    needs: [verify, auto_tag]
+    if: always() && needs.verify.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || needs.auto_tag.outputs.should_release == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ needs.auto_tag.outputs.tag || github.ref }}
 
       - uses: actions/setup-node@v4
         with:
@@ -56,7 +127,8 @@ jobs:
 
       - name: Generate app/manifest.json & Release ZIP
         run: |
-          VERSION="${GITHUB_REF_NAME:-dev}"
+          VERSION="${{ needs.auto_tag.outputs.tag || github.ref_name }}"
+          VERSION="${VERSION:-dev}"
           REQ_SHA=$(sha256sum app/requirements.txt | awk '{print $1}')
           BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           cat > app/manifest.json <<EOF
@@ -86,13 +158,13 @@ jobs:
           path: ${{ env.ZIP_NAME }}
 
       - name: Generate release notes from tag annotation
-        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          NOTES=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")
+          TAG="${{ needs.auto_tag.outputs.tag || github.ref_name }}"
+          NOTES=$(git tag -l --format='%(contents)' "$TAG")
           if [ -z "$(echo "$NOTES" | tr -d '[:space:]')" ]; then
-            PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+            PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
             if [ -n "$PREV_TAG" ]; then
-              NOTES=$(git log --pretty=format:"- %s (%h)" "${PREV_TAG}..${GITHUB_REF_NAME}")
+              NOTES=$(git log --pretty=format:"- %s (%h)" "${PREV_TAG}..${TAG}")
             else
               NOTES=$(git log -n 20 --pretty=format:"- %s (%h)")
             fi
@@ -100,8 +172,8 @@ jobs:
           printf '%s\n' "$NOTES" > release_notes.md
 
       - name: Publish GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.auto_tag.outputs.tag || github.ref_name }}
           files: ${{ env.ZIP_NAME }}
           body_path: release_notes.md
