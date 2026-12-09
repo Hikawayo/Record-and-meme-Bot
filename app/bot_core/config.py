@@ -102,6 +102,7 @@ class CommandsSection(BaseModel):
     leaderboard_show_hits: bool = True
     # Weighted anti-repeat random draw settings
     random_avoid_recent_window: int = 10
+    random_avoid_recent_days: float = 3.0
     random_unseen_weight: float = 4.0
     random_staleness_days: float = 7.0
 
@@ -153,6 +154,8 @@ class MediaSection(BaseModel):
     outbound_max_height: int = 560
     # Exempt custom collections (e.g. /随机图片) from outbound image compression by default
     exempt_custom_collections: bool = True
+    # Auto-detect and exempt static Mirage Tank (幻影坦克) images from outbound compression
+    preserve_mirage_tank: bool = True
 
 
 class CardRendererSection(BaseModel):
