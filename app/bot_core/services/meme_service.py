@@ -565,6 +565,7 @@ class MemeService:
             [("meme_template", t.key) for t in enabled],
             chat_id=chat_id,
             avoid_recent=avoid_n,
+            avoid_recent_days=cfg.commands.random_avoid_recent_days,
             unseen_weight=cfg.commands.random_unseen_weight,
             staleness_days=cfg.commands.random_staleness_days,
         )
@@ -722,20 +723,30 @@ class MemeService:
         tpl: MemeTemplateInfo,
         texts: list[str],
         target_accounts: list[str],
+        *,
+        chat_id: str = "",
     ) -> list[str]:
-        """V1 micro-enhancement: if template expects text and user omitted it, pull random text quote from target account."""
+        """V1 micro-enhancement: if template expects text and user omitted it, pull anti-repeat random text quote."""
         if tpl.max_texts <= 0:
             return []
         out = list(texts)[: tpl.max_texts]
         needed = max(tpl.min_texts, 1 if (tpl.max_texts > 0 and not out and tpl.default_texts) else 0)
-        if not self.config_mgr.config.meme_engine.autofill_quote_text or len(out) >= needed:
+        cfg = self.config_mgr.config
+        if not cfg.meme_engine.autofill_quote_text or len(out) >= needed:
             return out[: tpl.max_texts]
 
         for acct in target_accounts:
             if len(out) >= needed:
                 break
             members = self.identity.get_group_members(acct)
-            quote = self.repo.get_random_text_quote_for_accounts(members)
+            quote = self.repo.get_random_text_quote_for_accounts(
+                members,
+                chat_id=chat_id,
+                avoid_recent=cfg.commands.random_avoid_recent_window,
+                avoid_recent_days=cfg.commands.random_avoid_recent_days,
+                unseen_weight=cfg.commands.random_unseen_weight,
+                staleness_days=cfg.commands.random_staleness_days,
+            )
             if quote and quote.content.strip():
                 out.append(quote.content.strip()[:60])
 
@@ -758,6 +769,7 @@ class MemeService:
         texts: list[str] | None = None,
         options: dict[str, Any] | None = None,
         fallback_sender: str = "",
+        chat_id: str = "",
     ) -> Path:
         """Render meme image via meme-generator-rs or mock engine under single-concurrency lock."""
         tpl = self.get_template(key)
@@ -798,6 +810,7 @@ class MemeService:
             tpl,
             list(texts or []),
             accts or ([fallback_sender] if fallback_sender else []),
+            chat_id=chat_id,
         )
         final_opts = self._merge_default_options(tpl, options or {})
 
@@ -832,6 +845,60 @@ class MemeService:
             if v is not None:
                 merged[k] = v
         return merged
+
+    @staticmethod
+    def _parse_text_too_long_error(resp_text: str) -> tuple[bool, str]:
+        """Detect meme-generator-rs code 560 (Text is too long) and return (is_too_long, offending_text)."""
+        raw = resp_text or ""
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            code = payload.get("code")
+            msg = str(payload.get("message") or payload.get("detail") or "")
+            data = payload.get("data")
+            offending = str(data.get("text") or "") if isinstance(data, dict) else ""
+            if code == 560 or "text is too long" in msg.lower() or "文字过长" in msg:
+                return True, offending
+        low = raw.lower()
+        if "text is too long" in low or "文字过长" in raw:
+            return True, ""
+        return False, ""
+
+    @staticmethod
+    def _shorten_text_for_retry(text: str) -> str | None:
+        """Progressively shorten an overlong meme text while keeping readability."""
+        core = text.rstrip("…").rstrip(".")
+        if not core:
+            core = text
+        n = len(core)
+        if n <= 1:
+            return None
+        next_len = max(1, min(n - 1, int(n * 0.7)))
+        if next_len >= 4:
+            return core[: next_len - 1] + "…"
+        return core[:next_len]
+
+    @classmethod
+    def _truncate_texts_for_retry(cls, current_texts: list[str], offending: str = "") -> list[str] | None:
+        """Return a new text list with the offending (or longest) entry shortened, or None if impossible."""
+        if not current_texts:
+            return None
+        target_idx = -1
+        if offending:
+            for i, t in enumerate(current_texts):
+                if t == offending:
+                    target_idx = i
+                    break
+        if target_idx < 0:
+            target_idx = max(range(len(current_texts)), key=lambda i: len(current_texts[i]))
+        shortened = cls._shorten_text_for_retry(current_texts[target_idx])
+        if shortened is None or shortened == current_texts[target_idx]:
+            return None
+        updated = list(current_texts)
+        updated[target_idx] = shortened
+        return updated
 
     @staticmethod
     def _detect_ext(data: bytes, content_type: str = "") -> str:
@@ -872,12 +939,31 @@ class MemeService:
                     raise RuntimeError("meme-generator-rs 上传图片未返回 image_id")
                 uploaded_refs.append({"name": disp_name or f"user_{idx + 1}", "id": img_id})
 
-            req_json = {
-                "images": uploaded_refs,
-                "texts": texts,
-                "options": options,
-            }
-            resp = await client.post(f"{base}/memes/{tpl.key}", json=req_json)
+            attempt_texts = list(texts)
+            resp: httpx.Response | None = None
+            for _attempt in range(9):
+                req_json = {
+                    "images": uploaded_refs,
+                    "texts": attempt_texts,
+                    "options": options,
+                }
+                resp = await client.post(f"{base}/memes/{tpl.key}", json=req_json)
+                if resp.is_success:
+                    break
+                is_too_long, offending = self._parse_text_too_long_error(resp.text)
+                if not is_too_long:
+                    break
+                next_texts = self._truncate_texts_for_retry(attempt_texts, offending)
+                if next_texts is None:
+                    break
+                logger.info(
+                    "meme-generator-rs %s text too long; retrying with shortened text (%s -> %s)",
+                    tpl.key,
+                    attempt_texts,
+                    next_texts,
+                )
+                attempt_texts = next_texts
+            assert resp is not None
             if not resp.is_success:
                 raise RuntimeError(f"meme-generator-rs 渲染失败 ({resp.status_code}): {resp.text[:200]}")
 
@@ -911,12 +997,24 @@ class MemeService:
         base = self.config_mgr.config.meme_engine.base_url.rstrip("/")
         timeout = self.config_mgr.config.meme_engine.timeout_seconds
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-            files = [("images", (f"img_{i}.png", data, "image/png")) for i, (_, data) in enumerate(image_payloads)]
-            data_fields: list[tuple[str, str]] = [("texts", t) for t in texts]
-            if options:
-                data_fields.append(("args", json.dumps(options, ensure_ascii=False)))
-
-            resp = await client.post(f"{base}/memes/{tpl.key}/", files=files, data=data_fields, follow_redirects=True)
+            attempt_texts = list(texts)
+            resp: httpx.Response | None = None
+            for _attempt in range(9):
+                files = [("images", (f"img_{i}.png", data, "image/png")) for i, (_, data) in enumerate(image_payloads)]
+                data_fields: list[tuple[str, str]] = [("texts", t) for t in attempt_texts]
+                if options:
+                    data_fields.append(("args", json.dumps(options, ensure_ascii=False)))
+                resp = await client.post(f"{base}/memes/{tpl.key}/", files=files, data=data_fields, follow_redirects=True)
+                if resp.is_success:
+                    break
+                is_too_long, offending = self._parse_text_too_long_error(resp.text)
+                if not is_too_long:
+                    break
+                next_texts = self._truncate_texts_for_retry(attempt_texts, offending)
+                if next_texts is None:
+                    break
+                attempt_texts = next_texts
+            assert resp is not None
             if not resp.is_success:
                 raise RuntimeError(f"meme-generator (Python HTTP) 渲染失败 ({resp.status_code}): {resp.text[:200]}")
 
