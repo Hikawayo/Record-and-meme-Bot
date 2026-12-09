@@ -95,6 +95,7 @@ class RecordModel(BaseModel):
     recorder_name: str = ""
     no_card: int = 0
     hit_count: int = 1
+    remark: str = ""
 
 
 class CollectionModel(BaseModel):

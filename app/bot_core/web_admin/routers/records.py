@@ -16,6 +16,10 @@ class NoCardUpdateRequest(BaseModel):
     no_card: int
 
 
+class RecordRemarkUpdateRequest(BaseModel):
+    remark: str = ""
+
+
 class GroupRemarkRequest(BaseModel):
     group_id: str
     remark: str
@@ -93,6 +97,16 @@ async def toggle_no_card(request: Request, seq: int, body: NoCardUpdateRequest):
     request.app.state.auth.require_admin(request)
     rt = request.app.state.runtime
     updated = rt.repo.set_no_card(seq, body.no_card)
+    if not updated:
+        raise HTTPException(status_code=404, detail="记录不存在")
+    return updated.model_dump()
+
+
+@router.patch("/{seq}/remark")
+async def update_record_remark(request: Request, seq: int, body: RecordRemarkUpdateRequest):
+    request.app.state.auth.require_admin(request)
+    rt = request.app.state.runtime
+    updated = rt.repo.set_remark(seq, body.remark)
     if not updated:
         raise HTTPException(status_code=404, detail="记录不存在")
     return updated.model_dump()

@@ -49,7 +49,8 @@ def test_version_and_schema_v3_migration(tmp_path: Path) -> None:
     conn.close()
 
     db = Database(db_file, backup_dir=tmp_path / "backups")
-    assert db.get_schema_version() == CURRENT_SCHEMA_VERSION == 3
+    assert db.get_schema_version() == CURRENT_SCHEMA_VERSION
+    assert db.get_schema_version() >= 3
     repo = Repository(db)
     assert repo.get_record(1) is not None
     with db.read() as rconn:
