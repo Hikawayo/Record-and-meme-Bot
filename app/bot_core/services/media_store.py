@@ -328,6 +328,7 @@ class MediaStore:
         recorder_name: str = "",
         no_card: int = 0,
         content: str = "",
+        remark: str = "",
     ) -> IngestResult:
         """Stage to temp/, run 3-hash dedup / atomic HD replacement, and persist record."""
         tmp_path = await self.stage_source_to_temp(
@@ -345,7 +346,11 @@ class MediaStore:
             if exact is not None:
                 tmp_path.unlink(missing_ok=True)
                 new_hits = self.repo.increment_hit_count(exact.seq)
-                rec = self.repo.get_record(exact.seq)
+                rec = (
+                    self.repo.append_remark(exact.seq, remark)
+                    if remark.strip()
+                    else self.repo.get_record(exact.seq)
+                )
                 return IngestResult(
                     status="duplicate_exact",
                     seq=exact.seq,
@@ -372,7 +377,7 @@ class MediaStore:
                     p_dist <= cfg.phash_replace_threshold or d_dist <= cfg.dhash_replace_threshold
                 )
                 if within_replace and self._is_better_quality(info, existing):
-                    return self._atomic_hd_replace(tmp_path, info, existing, p_dist, d_dist)
+                    return self._atomic_hd_replace(tmp_path, info, existing, p_dist, d_dist, remark=remark)
 
                 # Similar but NOT an HD upgrade
                 if cfg.similar_action == "warn_skip":
@@ -410,6 +415,7 @@ class MediaStore:
                         recorder=recorder,
                         recorder_name=recorder_name,
                         no_card=no_card,
+                        remark=remark,
                         conn=tx,
                     )
                     self.repo.upsert_image_hash(
@@ -453,6 +459,7 @@ class MediaStore:
         existing: ImageHashModel,
         p_dist: int,
         d_dist: int,
+        remark: str = "",
     ) -> IngestResult:
         """Move verified temp file to formal images/, then atomically update records + collection_items + image_hashes."""
         final_name = f"img_hd_{existing.seq}_{uuid.uuid4().hex[:8]}{info.ext}"
@@ -489,6 +496,8 @@ class MediaStore:
                     ),
                     conn=tx,
                 )
+                if remark.strip():
+                    self.repo.append_remark(existing.seq, remark, conn=tx)
                 hit_row = tx.execute("SELECT hit_count FROM records WHERE seq = ?;", (existing.seq,)).fetchone()
                 new_hits = int(hit_row["hit_count"]) if hit_row else 1
         except Exception:

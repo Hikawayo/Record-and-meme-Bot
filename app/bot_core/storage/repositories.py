@@ -34,6 +34,7 @@ def _row_to_record(row: sqlite3.Row) -> RecordModel:
         recorder_name=row["recorder_name"] or "",
         no_card=1 if int(row["no_card"] or 0) else 0,
         hit_count=int(row["hit_count"] or 1) if "hit_count" in keys else 1,
+        remark=(row["remark"] or "") if "remark" in keys else "",
     )
 
 
@@ -77,12 +78,14 @@ class Repository:
         recorder: str = "",
         recorder_name: str = "",
         no_card: int = 0,
+        remark: str = "",
         created_at: str | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> RecordModel:
         ts = created_at or now_created_at()
         kind_val = "image" if kind == "image" else "text"
         no_card_val = 1 if no_card else 0
+        remark_val = (remark or "").strip()
 
         def _insert(c: sqlite3.Connection) -> RecordModel:
             cur = c.execute(
@@ -90,8 +93,8 @@ class Repository:
                 INSERT INTO records (
                     content, msg_id, sender, sender_name, group_id,
                     sent_at, created_at, kind, file_path,
-                    recorder, recorder_name, no_card, hit_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1);
+                    recorder, recorder_name, no_card, hit_count, remark
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);
                 """,
                 (
                     content,
@@ -106,6 +109,7 @@ class Repository:
                     recorder,
                     recorder_name,
                     no_card_val,
+                    remark_val,
                 ),
             )
             seq = int(cur.lastrowid)
@@ -147,6 +151,44 @@ class Repository:
             row = tx.execute("SELECT * FROM records WHERE seq = ?;", (seq,)).fetchone()
             return _row_to_record(row) if row else None
 
+    def set_remark(self, seq: int, remark: str) -> RecordModel | None:
+        val = (remark or "").strip()
+        with self.db.transaction() as tx:
+            tx.execute("UPDATE records SET remark = ? WHERE seq = ?;", (val, seq))
+            row = tx.execute("SELECT * FROM records WHERE seq = ?;", (seq,)).fetchone()
+            return _row_to_record(row) if row else None
+
+    def append_remark(
+        self,
+        seq: int,
+        remark: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> RecordModel | None:
+        new_val = (remark or "").strip()
+
+        def _upd(c: sqlite3.Connection) -> RecordModel | None:
+            row = c.execute("SELECT * FROM records WHERE seq = ?;", (seq,)).fetchone()
+            if not row:
+                return None
+            if not new_val:
+                return _row_to_record(row)
+            existing = (row["remark"] or "").strip()
+            if not existing:
+                merged = new_val
+            elif new_val == existing or f" {new_val} " in f" {existing} ":
+                merged = existing
+            else:
+                merged = f"{existing} {new_val}"
+            if merged != existing:
+                c.execute("UPDATE records SET remark = ? WHERE seq = ?;", (merged, seq))
+                row = c.execute("SELECT * FROM records WHERE seq = ?;", (seq,)).fetchone()
+            return _row_to_record(row) if row else None
+
+        if conn is not None:
+            return _upd(conn)
+        with self.db.transaction() as tx:
+            return _upd(tx)
+
     def list_records(
         self,
         *,
@@ -167,18 +209,19 @@ class Repository:
             params.append(kind)
         if keyword:
             like = f"%{keyword}%"
-            # Keyword matches sender_name, sender, or text content (NOT image content!)
+            # Keyword matches sender_name, sender, text content (NOT image content!), or remark
             if sender_accounts:
                 placeholders = ",".join("?" for _ in sender_accounts)
                 where.append(
-                    f"(sender_name LIKE ? OR LOWER(sender) IN ({placeholders}) OR (kind = 'text' AND content LIKE ?))"
+                    f"(sender_name LIKE ? OR LOWER(sender) IN ({placeholders}) OR (kind = 'text' AND content LIKE ?) OR remark LIKE ?)"
                 )
                 params.append(like)
                 params.extend(acc.lower() for acc in sender_accounts)
                 params.append(like)
+                params.append(like)
             else:
-                where.append("(sender_name LIKE ? OR sender LIKE ? OR (kind = 'text' AND content LIKE ?))")
-                params.extend([like, like, like])
+                where.append("(sender_name LIKE ? OR sender LIKE ? OR (kind = 'text' AND content LIKE ?) OR remark LIKE ?)")
+                params.extend([like, like, like, like])
         elif sender_accounts:
             placeholders = ",".join("?" for _ in sender_accounts)
             where.append(f"LOWER(sender) IN ({placeholders})")
@@ -214,6 +257,8 @@ class Repository:
             conds.append("LOWER(sender) LIKE ?")
             params.append(like.lower())
         conds.append("(kind = 'text' AND content LIKE ?)")
+        params.append(like)
+        conds.append("remark LIKE ?")
         params.append(like)
 
         sql = f"SELECT * FROM records WHERE {' OR '.join(conds)} ORDER BY seq DESC LIMIT ?;"
@@ -299,6 +344,8 @@ class Repository:
             params.append(like.lower())
         conds.append("(kind = 'text' AND content LIKE ?)")
         params.append(like)
+        conds.append("remark LIKE ?")
+        params.append(like)
 
         sql = f"SELECT seq FROM records WHERE {' OR '.join(conds)};"
         with self.db.read() as conn:
@@ -367,8 +414,8 @@ class Repository:
         like = f"%{kw}%"
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT seq FROM records WHERE content LIKE ? OR sender_name LIKE ? OR sender LIKE ?;",
-                (like, like, like),
+                "SELECT seq FROM records WHERE (kind = 'text' AND content LIKE ?) OR remark LIKE ? OR sender_name LIKE ? OR sender LIKE ?;",
+                (like, like, like, like),
             ).fetchall()
         candidates = [("record", str(int(r["seq"]))) for r in rows]
         picked = self.pick_weighted_candidate(
