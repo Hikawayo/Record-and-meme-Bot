@@ -200,3 +200,83 @@ async def test_day_based_anti_repeat_and_query_random_and_autofill(isolated_runt
         assert len(texts) == 1
         filled_texts.append(texts[0])
     assert len(set(filled_texts)) == 4, f"Expected 4 distinct autofilled quotes, got {filled_texts}"
+
+
+def test_miragetank_rs_rgb_checkerboard_high_contrast_detected(isolated_runtime, tmp_path: Path) -> None:
+    """Reproduce meme-emoji miragetank.rs on white-bg B&W inputs where alpha semi_ratio == 0."""
+    rt = isolated_runtime
+    rt.config_mgr.config.media.outbound_max_width = 320
+    rt.config_mgr.config.media.outbound_max_height = 360
+    rt.config_mgr.config.media.preserve_mirage_tank = True
+
+    out = Image.new("RGBA", (500, 500))
+    px = out.load()
+    for y in range(500):
+        for x in range(500):
+            inside = 150 <= x < 350 and 150 <= y < 350
+            if (x + y) % 2 == 0:
+                px[x, y] = (255, 255, 255, 255 if inside else 0)
+            else:
+                px[x, y] = (0, 0, 0, 255 if inside else 0)
+    mirage_rs_path = tmp_path / "miragetank_rs_bw.png"
+    out.save(mirage_rs_path, format="PNG")
+    assert rt.media_store.fit_outbound_image(mirage_rs_path) == mirage_rs_path.resolve()
+
+
+@pytest.mark.asyncio
+async def test_multi_image_and_multi_text_universal_autofill(isolated_runtime) -> None:
+    rt = isolated_runtime
+    # Seed 3 distinct members and 3 distinct quotes
+    rt.repo.create_record(content="语录甲", sender="u101", sender_name="成员甲", recorder="admin001", kind="text")
+    rt.repo.create_record(content="语录乙", sender="u102", sender_name="成员乙", recorder="admin001", kind="text")
+    rt.repo.create_record(content="语录丙", sender="u103", sender_name="成员丙", recorder="admin001", kind="text")
+    rt.identity.rebuild_index()
+
+    tpl_dual = MemeTemplateInfo(
+        key="miragetank",
+        keywords=["幻影坦克"],
+        min_images=2,
+        max_images=2,
+        min_texts=0,
+        max_texts=0,
+        is_mock=True,
+    )
+    rt.meme_service._templates["miragetank"] = tpl_dual
+
+    captured_names: list[list[str]] = []
+    orig_mock = rt.meme_service._render_mock_meme_sync
+
+    def spy_mock(tpl, image_payloads, texts, options):
+        captured_names.append([name for name, _ in image_payloads])
+        return orig_mock(tpl, image_payloads, texts, options)
+
+    with patch.object(rt.meme_service, "_render_mock_meme_sync", side_effect=spy_mock):
+        # 1. No args -> slot 1 = fallback_sender (成员甲), slot 2 = random distinct member (!= 成员甲)
+        await rt.meme_service.render_meme("miragetank", accounts=[], fallback_sender="u101", chat_id="g_dual")
+        assert len(captured_names[-1]) == 2
+        assert captured_names[-1][0] == "成员甲"
+        assert captured_names[-1][1] != "成员甲"
+
+        # 2. Explicit 2 accounts -> exact order [成员乙, 成员丙]
+        await rt.meme_service.render_meme(
+            "miragetank",
+            accounts=["u102", "u103"],
+            fallback_sender="u101",
+            chat_id="g_dual",
+        )
+        assert captured_names[-1] == ["成员乙", "成员丙"]
+
+    # 3. Multi-text template (min_texts=3) fills 3 distinct quotes without repeating within the same meme
+    tpl_multi_text = MemeTemplateInfo(
+        key="three_lines",
+        keywords=["三连"],
+        min_images=0,
+        max_images=0,
+        min_texts=3,
+        max_texts=3,
+        default_texts=["默认1", "默认2", "默认3"],
+    )
+    filled = rt.meme_service.autofill_missing_texts(tpl_multi_text, [], ["u101"], chat_id="g_multi_text")
+    assert len(filled) == 3
+    assert len(set(filled)) == 3
+    assert set(filled) == {"语录甲", "语录乙", "语录丙"}

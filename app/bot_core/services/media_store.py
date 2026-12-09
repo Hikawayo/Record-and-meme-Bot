@@ -658,31 +658,40 @@ class MediaStore:
 
         zero_ratio = hist[0] / total
         full_ratio = hist[255] / total
-        if zero_ratio >= 0.15 and full_ratio >= 0.15:
-            w, h = alpha.size
+        def _checkerboard_ratio(channel: Image.Image, diff_threshold: int) -> float:
+            w, h = channel.size
             cw = min(w, 128)
             ch = min(h, 128)
-            if cw >= 4 and ch >= 4:
-                left = (w - cw) // 2
-                top = (h - ch) // 2
-                crop = alpha.crop((left, top, left + cw, top + ch))
-                raw = crop.tobytes()
-                transitions = 0
-                pairs = 0
-                for y in range(ch):
-                    row_off = y * cw
-                    for x in range(cw - 1):
-                        if abs(raw[row_off + x] - raw[row_off + x + 1]) >= 128:
+            if cw < 4 or ch < 4:
+                return 0.0
+            left = (w - cw) // 2
+            top = (h - ch) // 2
+            raw = channel.crop((left, top, left + cw, top + ch)).tobytes()
+            transitions = 0
+            pairs = 0
+            for y in range(ch):
+                row_off = y * cw
+                for x in range(cw - 1):
+                    if abs(raw[row_off + x] - raw[row_off + x + 1]) >= diff_threshold:
+                        transitions += 1
+                    pairs += 1
+                if y + 1 < ch:
+                    next_off = (y + 1) * cw
+                    for x in range(cw):
+                        if abs(raw[row_off + x] - raw[next_off + x]) >= diff_threshold:
                             transitions += 1
                         pairs += 1
-                    if y + 1 < ch:
-                        next_off = (y + 1) * cw
-                        for x in range(cw):
-                            if abs(raw[row_off + x] - raw[next_off + x]) >= 128:
-                                transitions += 1
-                            pairs += 1
-                if pairs > 0 and (transitions / pairs) >= 0.35:
-                    return True
+            return (transitions / pairs) if pairs > 0 else 0.0
+
+        # Binary-alpha checkerboard Mirage Tank
+        if zero_ratio >= 0.15 and full_ratio >= 0.15:
+            if _checkerboard_ratio(alpha, 128) >= 0.35:
+                return True
+
+        # RGB luminance checkerboard Mirage Tank (e.g. meme-emoji miragetank.rs:
+        # even pixels (255,255,255,255-top_l), odd pixels (0,0,0,255-bottom_l))
+        if _checkerboard_ratio(img.convert("L"), 180) >= 0.45:
+            return True
         return False
 
     def fit_outbound_image(
@@ -710,11 +719,11 @@ class MediaStore:
         try:
             with Image.open(path) as img:
                 is_anim = getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1
+                if media_cfg.preserve_mirage_tank and self._is_mirage_tank_image(img):
+                    return path.resolve()
                 if is_anim:
                     orig_w, orig_h = img.size
                 else:
-                    if media_cfg.preserve_mirage_tank and self._is_mirage_tank_image(img):
-                        return path.resolve()
                     frame0 = ImageOps.exif_transpose(img.copy())
                     orig_w, orig_h = frame0.size
 
