@@ -718,6 +718,37 @@ class MemeService:
     # Rendering (with V1 Micro-Enhancement #1: autofill historical quote text)
     # ------------------------------------------------------------------
 
+    def _pick_random_distinct_member_account(
+        self,
+        *,
+        exclude_canonicals: set[str],
+        chat_id: str = "",
+    ) -> str | None:
+        """Pick an anti-repeat random group member outside already-selected equivalence groups."""
+        groups = self.identity.list_member_groups()
+        with_avatar = [
+            g["canonical"]
+            for g in groups
+            if g.get("canonical") and g["canonical"] not in exclude_canonicals and g.get("has_avatar")
+        ]
+        pool = with_avatar or [
+            g["canonical"]
+            for g in groups
+            if g.get("canonical") and g["canonical"] not in exclude_canonicals
+        ]
+        if not pool:
+            return None
+        cfg = self.config_mgr.config
+        picked = self.repo.pick_weighted_candidate(
+            [("meme_member", c) for c in pool],
+            chat_id=chat_id,
+            avoid_recent=min(cfg.commands.random_avoid_recent_window, max(0, len(pool) - 1)),
+            avoid_recent_days=cfg.commands.random_avoid_recent_days,
+            unseen_weight=cfg.commands.random_unseen_weight,
+            staleness_days=cfg.commands.random_staleness_days,
+        )
+        return picked[1] if picked else random.choice(pool)
+
     def autofill_missing_texts(
         self,
         tpl: MemeTemplateInfo,
@@ -726,7 +757,7 @@ class MemeService:
         *,
         chat_id: str = "",
     ) -> list[str]:
-        """V1 micro-enhancement: if template expects text and user omitted it, pull anti-repeat random text quote."""
+        """Fill missing text slots (1 or multiple) with distinct anti-repeat quotes from target accounts or group pool."""
         if tpl.max_texts <= 0:
             return []
         out = list(texts)[: tpl.max_texts]
@@ -735,22 +766,49 @@ class MemeService:
         if not cfg.meme_engine.autofill_quote_text or len(out) >= needed:
             return out[: tpl.max_texts]
 
-        for acct in target_accounts:
-            if len(out) >= needed:
-                break
-            members = self.identity.get_group_members(acct)
-            quote = self.repo.get_random_text_quote_for_accounts(
-                members,
+        used_seqs: set[int] = set()
+        # Pass 1: cycle through target accounts to pull distinct quotes for each slot
+        if target_accounts:
+            exhausted: set[str] = set()
+            cursor = 0
+            while len(out) < needed and len(exhausted) < len(target_accounts):
+                acct = target_accounts[cursor % len(target_accounts)]
+                cursor += 1
+                if acct in exhausted:
+                    continue
+                members = self.identity.get_group_members(acct)
+                quote = self.repo.get_random_text_quote_for_accounts(
+                    members,
+                    chat_id=chat_id,
+                    avoid_recent=cfg.commands.random_avoid_recent_window,
+                    avoid_recent_days=cfg.commands.random_avoid_recent_days,
+                    unseen_weight=cfg.commands.random_unseen_weight,
+                    staleness_days=cfg.commands.random_staleness_days,
+                    exclude_seqs=used_seqs,
+                )
+                if quote and quote.content.strip():
+                    used_seqs.add(quote.seq)
+                    out.append(quote.content.strip()[:60])
+                else:
+                    exhausted.add(acct)
+
+        # Pass 2: if multi-text template still needs more lines, draw distinct quotes from global text pool
+        while len(out) < needed:
+            quote = self.repo.get_random_text_quote(
                 chat_id=chat_id,
                 avoid_recent=cfg.commands.random_avoid_recent_window,
                 avoid_recent_days=cfg.commands.random_avoid_recent_days,
                 unseen_weight=cfg.commands.random_unseen_weight,
                 staleness_days=cfg.commands.random_staleness_days,
+                exclude_seqs=used_seqs,
             )
             if quote and quote.content.strip():
+                used_seqs.add(quote.seq)
                 out.append(quote.content.strip()[:60])
+            else:
+                break
 
-        # Fall back to template defaults if still short
+        # Fall back to template defaults if DB has no more distinct quotes
         idx = 0
         while len(out) < tpl.min_texts:
             if idx < len(tpl.default_texts):
@@ -797,9 +855,29 @@ class MemeService:
             disp = self.identity.get_display_name(acct, fallback=acct)
             image_payloads.append((disp, buf.getvalue()))
 
-        # Ensure min_images satisfied (fill with fallback sender or generic avatar)
+        # Ensure min_images satisfied:
+        # - Slot 1 (if not already provided) uses fallback_sender;
+        # - Remaining slots pick distinct random group members (never cloning the same person when others exist).
+        effective_accounts = list(accts)
+        used_canonicals = {self.identity.resolve_canonical(a) for a in effective_accounts if a}
         while len(image_payloads) < tpl.min_images:
-            acct = fallback_sender or f"user_{len(image_payloads) + 1}"
+            acct = ""
+            if not image_payloads and fallback_sender:
+                acct = fallback_sender
+            else:
+                picked_member = self._pick_random_distinct_member_account(
+                    exclude_canonicals=used_canonicals,
+                    chat_id=chat_id,
+                )
+                if picked_member:
+                    acct = picked_member
+                elif fallback_sender and self.identity.resolve_canonical(fallback_sender) not in used_canonicals:
+                    acct = fallback_sender
+                else:
+                    acct = fallback_sender or f"user_{len(image_payloads) + 1}"
+            used_canonicals.add(self.identity.resolve_canonical(acct))
+            if acct not in effective_accounts:
+                effective_accounts.append(acct)
             avatar_img = (await asyncio.to_thread(self.identity.load_avatar_image, acct, 256)) or self._make_fallback_avatar(acct, 256)
             buf = io.BytesIO()
             avatar_img.save(buf, format="PNG")
@@ -809,7 +887,7 @@ class MemeService:
         final_texts = self.autofill_missing_texts(
             tpl,
             list(texts or []),
-            accts or ([fallback_sender] if fallback_sender else []),
+            effective_accounts or ([fallback_sender] if fallback_sender else []),
             chat_id=chat_id,
         )
         final_opts = self._merge_default_options(tpl, options or {})

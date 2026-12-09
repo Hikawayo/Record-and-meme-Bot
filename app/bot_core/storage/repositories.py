@@ -499,6 +499,7 @@ class Repository:
         avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
+        exclude_seqs: set[int] | None = None,
     ) -> RecordModel | None:
         """Pick a weighted anti-repeat pure-text quote for equivalence group (tracks draw_history)."""
         if not accounts:
@@ -512,7 +513,37 @@ class Repository:
                 """,
                 [a.lower() for a in accounts],
             ).fetchall()
-        candidates = [("record", str(int(r["seq"]))) for r in rows]
+        excluded = exclude_seqs or set()
+        candidates = [("record", str(int(r["seq"]))) for r in rows if int(r["seq"]) not in excluded]
+        picked = self.pick_weighted_candidate(
+            candidates,
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
+        if not picked:
+            return None
+        return self.get_record(int(picked[1]))
+
+    def get_random_text_quote(
+        self,
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+        exclude_seqs: set[int] | None = None,
+    ) -> RecordModel | None:
+        """Pick a weighted anti-repeat pure-text quote across all records (tracks draw_history)."""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT seq FROM records WHERE kind = 'text' AND TRIM(content) != '';"
+            ).fetchall()
+        excluded = exclude_seqs or set()
+        candidates = [("record", str(int(r["seq"]))) for r in rows if int(r["seq"]) not in excluded]
         picked = self.pick_weighted_candidate(
             candidates,
             chat_id=chat_id,
