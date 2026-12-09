@@ -17,6 +17,23 @@ from bot_core.models import (
 from bot_core.storage.database import Database, now_created_at
 
 
+def normalize_remark(raw: str) -> str:
+    """Normalize pipe-separated remark keywords while preserving multi-word phrases inside each keyword."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if "|" not in s and "｜" not in s:
+        return s
+    parts: list[str] = []
+    seen: set[str] = set()
+    for part in s.replace("｜", "|").split("|"):
+        cleaned = part.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            parts.append(cleaned)
+    return "|".join(parts)
+
+
 def _row_to_record(row: sqlite3.Row) -> RecordModel:
     keys = row.keys()
     return RecordModel(
@@ -85,7 +102,7 @@ class Repository:
         ts = created_at or now_created_at()
         kind_val = "image" if kind == "image" else "text"
         no_card_val = 1 if no_card else 0
-        remark_val = (remark or "").strip()
+        remark_val = normalize_remark(remark)
 
         def _insert(c: sqlite3.Connection) -> RecordModel:
             cur = c.execute(
@@ -152,7 +169,7 @@ class Repository:
             return _row_to_record(row) if row else None
 
     def set_remark(self, seq: int, remark: str) -> RecordModel | None:
-        val = (remark or "").strip()
+        val = normalize_remark(remark)
         with self.db.transaction() as tx:
             tx.execute("UPDATE records SET remark = ? WHERE seq = ?;", (val, seq))
             row = tx.execute("SELECT * FROM records WHERE seq = ?;", (seq,)).fetchone()
@@ -164,7 +181,7 @@ class Repository:
         remark: str,
         conn: sqlite3.Connection | None = None,
     ) -> RecordModel | None:
-        new_val = (remark or "").strip()
+        new_val = normalize_remark(remark)
 
         def _upd(c: sqlite3.Connection) -> RecordModel | None:
             row = c.execute("SELECT * FROM records WHERE seq = ?;", (seq,)).fetchone()
@@ -172,9 +189,11 @@ class Repository:
                 return None
             if not new_val:
                 return _row_to_record(row)
-            existing = (row["remark"] or "").strip()
+            existing = normalize_remark(row["remark"] or "")
             if not existing:
                 merged = new_val
+            elif "|" in existing or "|" in new_val:
+                merged = normalize_remark(f"{existing}|{new_val}")
             elif new_val == existing or f" {new_val} " in f" {existing} ":
                 merged = existing
             else:
