@@ -802,8 +802,54 @@ class CommandRouter:
         return {"handled": True, "command": "meme", "meme_key": tpl.key}
 
     async def _cmd_random_meme(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
-        tpl = self.meme_service.pick_random_template(chat_id=event.chat_id)
+        cleaned_rest = rest
+        linked_sender = ""
+        has_linked_text = False
+        extra_img_count = sum(
+            1
+            for seg in event.image_segments()
+            if seg.file_path and (p := self.media_store.resolve_path(seg.file_path)) and p.exists()
+        )
+
+        seq_match = re.search(r"(?:^|\s)#(\d+)(?=\s|$)", rest)
+        if seq_match:
+            linked_seq = int(seq_match.group(1))
+            linked_record = self.repo.get_record(linked_seq)
+            if linked_record is None:
+                await self.bridge.send_text(event.chat_id, f"未找到语录 #{linked_seq}。", source=source)
+                return {"handled": True, "command": "random_meme", "status": "quote_not_found"}
+            cleaned_rest = (rest[: seq_match.start()] + " " + rest[seq_match.end() :]).strip()
+            linked_sender = linked_record.sender or ""
+            if linked_record.kind == "text" and linked_record.content.strip():
+                has_linked_text = True
+            elif linked_record.kind == "image" and linked_record.file_path and extra_img_count == 0:
+                resolved_rec = self.media_store.resolve_path(linked_record.file_path)
+                if resolved_rec and resolved_rec.exists():
+                    extra_img_count = 1
+
+        at_ids = [seg.user_id for seg in event.at_segments() if seg.user_id]
+        min_members, prefer_text = self.meme_service.inspect_random_meme_inputs(
+            cleaned_rest,
+            at_user_ids=at_ids,
+            extra_image_count=extra_img_count,
+            linked_sender=linked_sender,
+            has_linked_text=has_linked_text,
+        )
+        tpl = self.meme_service.pick_random_template(
+            chat_id=event.chat_id,
+            min_members=min_members,
+            prefer_text=prefer_text,
+        )
         if not tpl:
+            if min_members > 0:
+                max_cap = self.meme_service.max_enabled_member_capacity()
+                if max_cap > 0:
+                    await self.bridge.send_text(
+                        event.chat_id,
+                        f"当前可用表情模板中，没有支持至少 {min_members} 人的模板（当前最高支持 {max_cap} 人）。",
+                        source=source,
+                    )
+                    return {"handled": True, "command": "random_meme", "status": "no_matching_capacity"}
             await self.bridge.send_text(event.chat_id, "暂无可用表情模板。", source=source)
             return {"handled": True, "command": "random_meme", "status": "empty"}
         res = await self._execute_meme(event, tpl.key, rest, source=source)
