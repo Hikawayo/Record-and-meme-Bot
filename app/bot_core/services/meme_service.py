@@ -555,14 +555,77 @@ class MemeService:
                 best = (score, tpl)
         return best[1] if best else None
 
-    def pick_random_template(self, *, chat_id: str = "") -> MemeTemplateInfo | None:
+    @classmethod
+    def template_member_capacity(cls, tpl: MemeTemplateInfo) -> int:
+        """Return max number of member slots (avatar images or name text slots) a template supports."""
+        avatar_slots = max(0, tpl.max_images)
+        name_slots = len(cls._get_name_text_slots(tpl))
+        return max(avatar_slots, name_slots)
+
+    def max_enabled_member_capacity(self) -> int:
+        enabled = self.list_templates(only_enabled=True)
+        return max((self.template_member_capacity(t) for t in enabled), default=0)
+
+    def inspect_random_meme_inputs(
+        self,
+        raw_args: str,
+        *,
+        at_user_ids: list[str] | None = None,
+        extra_image_count: int = 0,
+        linked_sender: str = "",
+        has_linked_text: bool = False,
+    ) -> tuple[int, bool]:
+        """Estimate required member slots and whether custom/linked text is present before picking a random template."""
+        accounts: list[str] = []
+        if at_user_ids:
+            for uid in at_user_ids:
+                if uid and uid not in accounts:
+                    accounts.append(uid)
+
+        has_extra_text = has_linked_text
+        seen_text = False
+        for tok in self._safe_tokenize(raw_args):
+            if "=" in tok and not tok.startswith("="):
+                continue
+            if tok.startswith("--"):
+                continue
+            clean_tok = tok.lstrip("@")
+            if not seen_text and clean_tok and self.identity.is_known_account(clean_tok):
+                accounts.append(clean_tok)
+                continue
+            seen_text = True
+            has_extra_text = True
+
+        if linked_sender and linked_sender not in accounts:
+            accounts.insert(0, linked_sender)
+
+        min_members = len(accounts) + max(0, extra_image_count)
+        return min_members, has_extra_text
+
+    def pick_random_template(
+        self,
+        *,
+        chat_id: str = "",
+        min_members: int = 0,
+        prefer_text: bool = False,
+    ) -> MemeTemplateInfo | None:
         enabled = self.list_templates(only_enabled=True)
         if not enabled:
             return None
+        pool = enabled
+        if min_members > 0:
+            pool = [t for t in pool if self.template_member_capacity(t) >= min_members]
+            if not pool:
+                return None
+        if prefer_text:
+            text_pool = [t for t in pool if t.max_texts > 0]
+            if text_pool:
+                pool = text_pool
+
         cfg = self.config_mgr.config
         avoid_n = max(0, cfg.meme_engine.random_avoid_recent)
         picked = self.repo.pick_weighted_candidate(
-            [("meme_template", t.key) for t in enabled],
+            [("meme_template", t.key) for t in pool],
             chat_id=chat_id,
             avoid_recent=avoid_n,
             avoid_recent_days=cfg.commands.random_avoid_recent_days,
@@ -571,8 +634,8 @@ class MemeService:
         )
         if not picked:
             return None
-        by_key = {t.key: t for t in enabled}
-        chosen = by_key.get(picked[1]) or enabled[0]
+        by_key = {t.key: t for t in pool}
+        chosen = by_key.get(picked[1]) or pool[0]
         self._recent_random.append(chosen.key)
         return chosen
 
@@ -639,11 +702,12 @@ class MemeService:
                 result.options[opt.name] = True
                 continue
 
-            # Step 2b: Account recognition (supports multiple consecutive accounts up to max_images)
+            # Step 2b: Account recognition (supports avatars, name text slots, and quote-autofill templates)
             clean_tok = tok.lstrip("@")
+            account_cap = max(self.template_member_capacity(tpl), 1 if tpl.min_texts > 0 else 0)
             if (
-                tpl.max_images > 0
-                and len(result.accounts) < tpl.max_images
+                account_cap > 0
+                and len(result.accounts) < account_cap
                 and self.identity.is_known_account(clean_tok)
                 and not remaining
             ):
@@ -882,10 +946,12 @@ class MemeService:
         # Each tuple stores (display_name, png_bytes) so meme-generator-rs receives real member names
         image_payloads: list[tuple[str, bytes]] = []
         for idx, raw in enumerate(extra_images or []):
+            if len(image_payloads) >= tpl.max_images:
+                break
             image_payloads.append((f"image_{idx + 1}", raw))
 
         for acct in accts:
-            if len(image_payloads) >= max(1, tpl.max_images):
+            if len(image_payloads) >= tpl.max_images:
                 break
             avatar_img = await asyncio.to_thread(self.identity.load_avatar_image, acct, 256)
             if avatar_img is None:
