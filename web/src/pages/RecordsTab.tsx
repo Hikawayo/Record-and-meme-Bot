@@ -29,6 +29,7 @@ interface RecordItem {
   recorder_name: string;
   no_card: number;
   hit_count: number;
+  remark?: string;
   thumb_url: string;
   original_url: string;
   card_preview_url?: string;
@@ -70,6 +71,8 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
   const [stats, setStats] = useState<StatsData | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [detail, setDetail] = useState<RecordItem | null>(null);
+  const [recordRemarkInput, setRecordRemarkInput] = useState('');
+  const [savingRecordRemark, setSavingRecordRemark] = useState(false);
   const [previewMode, setPreviewMode] = useState<'original' | 'card'>('original');
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [remarkModal, setRemarkModal] = useState(false);
@@ -149,6 +152,7 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
     try {
       const d = await apiGet<RecordItem>(`/api/records/${seq}`);
       setPreviewMode(d.kind === 'image' ? 'original' : 'card');
+      setRecordRemarkInput(d.remark || '');
       setDetail(d);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '读取详情失败');
@@ -162,6 +166,26 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
       else next.add(seq);
       return next;
     });
+  };
+
+  const handleSaveRecordRemark = async (nextRemark: string) => {
+    if (!detail) return;
+    const cleaned = nextRemark.trim();
+    setSavingRecordRemark(true);
+    try {
+      const updated = await apiJson<RecordItem>(`/api/records/${detail.seq}/remark`, 'PATCH', {
+        remark: cleaned,
+      });
+      const savedRemark = updated.remark || '';
+      setRecordRemarkInput(savedRemark);
+      setDetail((prev) => (prev && prev.seq === detail.seq ? { ...prev, remark: savedRemark } : prev));
+      setItems((prev) => prev.map((it) => (it.seq === detail.seq ? { ...it, remark: savedRemark } : it)));
+      onToast(savedRemark ? `#${detail.seq} 备注已保存` : `#${detail.seq} 备注已清除`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存备注失败');
+    } finally {
+      setSavingRecordRemark(false);
+    }
   };
 
   const handleToggleNoCard = async (rec: RecordItem) => {
@@ -273,7 +297,7 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
             <input
               className="c-input"
               value={searchInput}
-              placeholder="筛选发送人 / 账号 / 文本关键词"
+              placeholder="筛选发送人 / 账号 / 文本 / 备注关键词"
               onChange={(e) => setSearchInput(e.target.value)}
             />
             <button type="submit" className="c-btn-cta">
@@ -537,6 +561,56 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
                 <div className="tabular" style={{ marginTop: 8, color: 'var(--ink-muted)', wordBreak: 'break-all' }}>
                   SHA256: {detail.image_hash.sha256.slice(0, 24)}… · pHash: {detail.image_hash.phash} · dHash:{' '}
                   {detail.image_hash.dhash}
+                </div>
+              ) : null}
+              {isAdmin ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSaveRecordRemark(recordRemarkInput);
+                  }}
+                  style={{
+                    marginTop: 12,
+                    paddingTop: 12,
+                    borderTop: '1px solid var(--border-subtle, rgba(0, 0, 0, 0.08))',
+                  }}
+                >
+                  <label className="c-label" style={{ display: 'block', marginBottom: 6 }}>
+                    备注（用于 /查询 与搜索检索）
+                  </label>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <input
+                      className="c-input"
+                      style={{ flex: '1 1 220px' }}
+                      value={recordRemarkInput}
+                      placeholder="为图片或语录添加备注关键词，留空保存可清除"
+                      disabled={savingRecordRemark}
+                      onChange={(e) => setRecordRemarkInput(e.target.value)}
+                    />
+                    <button type="submit" className="c-btn-cta" disabled={savingRecordRemark}>
+                      保存备注
+                    </button>
+                    {detail.remark || recordRemarkInput.trim() ? (
+                      <button
+                        type="button"
+                        className="c-btn-chip danger"
+                        disabled={savingRecordRemark}
+                        onClick={() => void handleSaveRecordRemark('')}
+                      >
+                        删除备注
+                      </button>
+                    ) : null}
+                  </div>
+                </form>
+              ) : detail.remark ? (
+                <div
+                  style={{
+                    marginTop: 12,
+                    paddingTop: 10,
+                    borderTop: '1px solid var(--border-subtle, rgba(0, 0, 0, 0.08))',
+                  }}
+                >
+                  备注：{detail.remark}
                 </div>
               ) : null}
             </div>

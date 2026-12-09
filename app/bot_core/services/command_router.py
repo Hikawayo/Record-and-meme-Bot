@@ -106,8 +106,8 @@ class CommandRouter:
             if record_match is not None:
                 if source != "simulator" and not self.governance.check_group_cooldown(event.chat_id):
                     return {"handled": False, "reason": "group_cooldown"}
-                pure_image = record_match
-                return await self._cmd_record(event, pure_image=pure_image, source=source)
+                pure_image, remark = record_match
+                return await self._cmd_record(event, pure_image=pure_image, remark=remark, source=source)
 
         has_prefix, body = self._strip_prefix(raw_text)
         if not has_prefix or not body:
@@ -182,8 +182,12 @@ class CommandRouter:
         # 13. Direct /<表情词> [账号...] [文字] (silent if unmatched!)
         return await self._cmd_direct_meme(event, cmd, rest, source=source)
 
-    def _match_record_synonym(self, text: str) -> bool | None:
-        """Return None if not a record command; True if pure_image flag present, False otherwise."""
+    def _match_record_synonym(self, text: str) -> tuple[bool, str] | None:
+        """Return None if not a record command; otherwise (pure_image, remark).
+
+        Requires at least one whitespace character between the synonym and any trailing
+        text so casual replies like "记录这个干嘛" never false-trigger.
+        """
         cmds = self.config_mgr.config.commands
         clean = text.strip()
         # Allow optional prefix before synonym as well
@@ -192,13 +196,25 @@ class CommandRouter:
                 clean = clean[len(p) :].strip()
                 break
         pure_kw = cmds.pure_image_keyword.strip()
-        for syn in cmds.record_synonyms:
+        for syn in sorted((s.strip() for s in cmds.record_synonyms if s.strip()), key=len, reverse=True):
             if clean == syn:
-                return False
-            if pure_kw and clean.startswith(syn):
-                tail = clean[len(syn) :].strip()
-                if tail == pure_kw:
-                    return True
+                return (False, "")
+            if clean.startswith(syn):
+                rest_raw = clean[len(syn) :]
+                if not rest_raw or not rest_raw[0].isspace():
+                    continue
+                tail = rest_raw.strip()
+                if not tail:
+                    return (False, "")
+                if pure_kw:
+                    if tail == pure_kw:
+                        return (True, "")
+                    tokens = tail.split()
+                    if tokens[0] == pure_kw:
+                        return (True, " ".join(tokens[1:]).strip())
+                    if tokens[-1] == pure_kw:
+                        return (True, " ".join(tokens[:-1]).strip())
+                return (False, tail)
         return None
 
     @staticmethod
@@ -269,9 +285,17 @@ class CommandRouter:
     # Command Handlers
     # ------------------------------------------------------------------
 
-    async def _cmd_record(self, event: BridgeEvent, *, pure_image: bool, source: str) -> dict[str, Any]:
+    async def _cmd_record(
+        self,
+        event: BridgeEvent,
+        *,
+        pure_image: bool,
+        remark: str = "",
+        source: str,
+    ) -> dict[str, Any]:
         quoted = self._resolve_quoted_payload(event)
         no_card = 1 if pure_image else 0
+        clean_remark = (remark or "").strip()
 
         if quoted["image_path"] or quoted["image_url"]:
             try:
@@ -287,22 +311,25 @@ class CommandRouter:
                     recorder_name=event.sender.nickname,
                     no_card=no_card,
                     content=quoted["text"],
+                    remark=clean_remark,
                 )
             except Exception as exc:
                 await self.bridge.send_text(event.chat_id, f"记录图片失败：{exc}", source=source)
                 return {"handled": True, "command": "record", "error": str(exc)}
 
             self.identity.rebuild_index()
+            merged_remark = (res.record.remark if res.record else clean_remark).strip()
+            remark_hint = f"（备注：{merged_remark}）" if clean_remark and merged_remark else ""
             if res.status == "duplicate_exact":
-                msg = f"该图片已记录为 #{res.seq}（含典量 x{res.hit_count}）。"
+                msg = f"该图片已记录为 #{res.seq}（含典量 x{res.hit_count}）{remark_hint}。"
             elif res.status == "hd_replaced":
-                msg = f"检测到更清晰版本，已为 #{res.seq} 完成高清替换（含典量 x{res.hit_count}）。"
+                msg = f"检测到更清晰版本，已为 #{res.seq} 完成高清替换（含典量 x{res.hit_count}）{remark_hint}。"
             elif res.status == "similar_warning":
                 msg = f"疑似与 #{res.similar_seq} 相似，未重复入库；可发 /查询 {res.similar_seq} 查看。"
             else:
                 suffix = "（纯图片模式，后续默认直出原图）" if pure_image else ""
                 sim_hint = f"（提示：疑似与 #{res.similar_seq} 相似）" if res.similar_seq else ""
-                msg = f"已记录 #{res.seq}{suffix}{sim_hint}"
+                msg = f"已记录 #{res.seq}{suffix}{remark_hint}{sim_hint}"
             await self.bridge.send_text(event.chat_id, msg, source=source)
             return {"handled": True, "command": "record", "status": res.status, "seq": res.seq}
 
@@ -325,9 +352,12 @@ class CommandRouter:
             existing = self.repo.find_record_by_msg_id(quoted["message_id"])
             if existing is not None:
                 hits = self.repo.increment_hit_count(existing.seq)
+                if clean_remark:
+                    existing = self.repo.append_remark(existing.seq, clean_remark) or existing
+                remark_hint = f"（备注：{existing.remark}）" if clean_remark and existing.remark else ""
                 await self.bridge.send_text(
                     event.chat_id,
-                    f"该语录已记录为 #{existing.seq}（含典量 x{hits}）。",
+                    f"该语录已记录为 #{existing.seq}（含典量 x{hits}）{remark_hint}。",
                     source=source,
                 )
                 return {"handled": True, "command": "record", "status": "duplicate_msg", "seq": existing.seq}
@@ -344,9 +374,11 @@ class CommandRouter:
             recorder=event.sender.user_id,
             recorder_name=event.sender.nickname,
             no_card=0,
+            remark=clean_remark,
         )
         self.identity.rebuild_index()
-        await self.bridge.send_text(event.chat_id, f"已记录 #{rec.seq}", source=source)
+        remark_hint = f"（备注：{rec.remark}）" if rec.remark else ""
+        await self.bridge.send_text(event.chat_id, f"已记录 #{rec.seq}{remark_hint}", source=source)
         return {"handled": True, "command": "record", "status": "created", "seq": rec.seq}
 
     async def _send_record_output(
