@@ -83,6 +83,22 @@ class GovernanceSection(BaseModel):
     quota_warn_recall_seconds: int = 8
 
 
+class CommandRepliesSection(BaseModel):
+    record_created: str = "已记录 #{seq}{remark_hint}"
+    record_duplicate: str = "该语录已记录为 #{seq}（含典量 x{hits}）{remark_hint}。"
+    record_image_duplicate: str = "该图片已记录为 #{seq}（含典量 x{hits}）{remark_hint}。"
+    record_image_hd: str = "检测到更清晰版本，已为 #{seq} 完成高清替换（含典量 x{hits}）{remark_hint}。"
+    remark_updated: str = "已更新 #{seq} 的备注：{remark}"
+    remark_cleared: str = "已清空 #{seq} 的备注。"
+    query_not_found: str = "未找到与「{query}」相关的语录。"
+    meme_not_found: str = "未匹配到表情模板「{word}」。"
+    meme_not_found_suggest: str = "未匹配到表情模板「{word}」，你是不是想找：{suggestions}"
+    random_meme_picked: str = "随机到了这个：{meme_name}"
+    random_meme_no_capacity: str = "当前可用表情模板中，没有支持至少 {min_members} 人的模板（当前最高支持 {max_cap} 人）。"
+    cooldown_notice: str = "操作太快啦，请稍等几秒再试。"
+    quiet_hours_notice: str = ""
+
+
 class CommandsSection(BaseModel):
     prefixes: list[str] = Field(default_factory=lambda: ["/"])
     record_synonyms: list[str] = Field(
@@ -98,6 +114,19 @@ class CommandsSection(BaseModel):
     )
     pure_image_keyword: str = "纯图片"
     custom_pool_aliases: list[str] = Field(default_factory=lambda: ["随机图片", "随机照片"])
+    query_aliases: list[str] = Field(default_factory=lambda: ["查询"])
+    remark_aliases: list[str] = Field(default_factory=lambda: ["备注", "改备注"])
+    delete_aliases: list[str] = Field(default_factory=lambda: ["删除"])
+    random_aliases: list[str] = Field(default_factory=lambda: ["随机"])
+    daily_quote_aliases: list[str] = Field(default_factory=lambda: ["今日一典"])
+    leaderboard_aliases: list[str] = Field(default_factory=lambda: ["排行榜"])
+    help_aliases: list[str] = Field(default_factory=lambda: ["help", "帮助"])
+    quota_aliases: list[str] = Field(default_factory=lambda: ["查余额", "查额度", "查限额"])
+    meme_list_aliases: list[str] = Field(default_factory=lambda: ["表情列表", "表情list"])
+    random_meme_aliases: list[str] = Field(default_factory=lambda: ["随机表情"])
+    explicit_meme_aliases: list[str] = Field(default_factory=lambda: ["表情"])
+    add_collection_aliases: list[str] = Field(default_factory=lambda: ["添加合集"])
+    replies: CommandRepliesSection = Field(default_factory=CommandRepliesSection)
     leaderboard_default_limit: int = 10
     leaderboard_show_hits: bool = True
     # Weighted anti-repeat random draw settings

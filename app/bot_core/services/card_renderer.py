@@ -389,8 +389,9 @@ class CardRenderer:
         custom_aliases = " / ".join(f"{prefix}{a}" for a in cmds.custom_pool_aliases[:4])
 
         rows = [
-            ("引用记录", f"引用消息 + {synonyms}（可加「{cmds.pure_image_keyword}」只发原图）"),
-            ("查询语录", f"{prefix}查询 <序号/关键词> [带头] [原图]"),
+            ("引用记录", f"引用消息 + {synonyms} [备注]（可加「{cmds.pure_image_keyword}」）"),
+            ("修改备注", f"{prefix}备注 <序号> <关键词1|关键词2>（覆盖更新，也可引用发送）"),
+            ("查询语录", f"{prefix}查询 <序号/关键词/昵称> [带头] [原图]"),
             ("随机语录", f"{prefix}随机  |  {prefix}随机 <合集/成员/关键词>  |  {prefix}今日一典"),
             ("随机合集图", f"{custom_aliases}（仅抽 custom 合集）"),
             ("添加合集", f"引用消息 + {prefix}添加合集 <名称或账号>"),

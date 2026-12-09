@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import io
 import json
@@ -555,6 +556,42 @@ class MemeService:
                 best = (score, tpl)
         return best[1] if best else None
 
+    def suggest_templates(
+        self,
+        query: str,
+        *,
+        limit: int = 3,
+        allow_disabled: bool = False,
+    ) -> list[MemeTemplateInfo]:
+        """Return closest matching templates when an explicit /表情 lookup misses."""
+        q = (query or "").strip().lower()
+        if not q:
+            return []
+        pool = self.list_templates(only_enabled=not allow_disabled)
+        if not pool:
+            return []
+
+        q_chars = set(q)
+        scored: list[tuple[float, MemeTemplateInfo]] = []
+        for tpl in pool:
+            best_score = 0.0
+            candidates = [tpl.key, *tpl.keywords]
+            for cand in candidates:
+                cl = (cand or "").strip().lower()
+                if not cl:
+                    continue
+                ratio = difflib.SequenceMatcher(None, q, cl).ratio()
+                shared = len(q_chars & set(cl))
+                char_overlap = shared / max(len(q_chars), len(set(cl)), 1)
+                sub_bonus = 0.25 if (q in cl or cl in q) else 0.0
+                score = max(ratio, char_overlap * 0.85) + sub_bonus
+                if score > best_score:
+                    best_score = score
+            if best_score >= 0.3:
+                scored.append((best_score, tpl))
+        scored.sort(key=lambda item: (-item[0], item[1].key))
+        return [tpl for _, tpl in scored[: max(1, limit)]]
+
     @classmethod
     def template_member_capacity(cls, tpl: MemeTemplateInfo) -> int:
         """Return max number of member slots (avatar images or name text slots) a template supports."""
@@ -589,9 +626,9 @@ class MemeService:
                 continue
             if tok.startswith("--"):
                 continue
-            clean_tok = tok.lstrip("@")
-            if not seen_text and clean_tok and self.identity.is_known_account(clean_tok):
-                accounts.append(clean_tok)
+            resolved_acct = self.identity.resolve_account_token(tok)
+            if not seen_text and resolved_acct:
+                accounts.append(resolved_acct)
                 continue
             seen_text = True
             has_extra_text = True
@@ -703,15 +740,15 @@ class MemeService:
                 continue
 
             # Step 2b: Account recognition (supports avatars, name text slots, and quote-autofill templates)
-            clean_tok = tok.lstrip("@")
+            resolved_acct = self.identity.resolve_account_token(tok)
             account_cap = max(self.template_member_capacity(tpl), 1 if tpl.min_texts > 0 else 0)
             if (
                 account_cap > 0
                 and len(result.accounts) < account_cap
-                and self.identity.is_known_account(clean_tok)
+                and resolved_acct
                 and not remaining
             ):
-                result.accounts.append(clean_tok)
+                result.accounts.append(resolved_acct)
                 continue
 
             # Step 3: Remaining text tokens

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
 from collections import OrderedDict
 from datetime import date
@@ -18,13 +19,18 @@ from bot_core.services.identity_service import IdentityService
 from bot_core.services.media_store import MediaStore
 from bot_core.services.meme_service import MemeService
 from bot_core.storage.database import now_sent_at_ms
-from bot_core.storage.repositories import Repository
+from bot_core.storage.repositories import Repository, normalize_remark
 
 logger = logging.getLogger(__name__)
 
 
+class _SafeFormatDict(dict):
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
 class CommandRouter:
-    """Dispatches standard BridgeEvents across all 13 V1 commands."""
+    """Dispatches standard BridgeEvents across all V1 commands with configurable aliases and replies."""
 
     def __init__(
         self,
@@ -72,6 +78,24 @@ class CommandRouter:
     def get_cached_message(self, msg_id: str) -> BridgeEvent | None:
         return self._recent_messages.get(msg_id)
 
+    @staticmethod
+    def _alias_set(aliases: list[str]) -> set[str]:
+        return {a.strip().lower() for a in aliases if a and a.strip()}
+
+    @staticmethod
+    def _render_reply(template_str: str, **kwargs: Any) -> str:
+        raw = (template_str or "").strip()
+        if not raw:
+            return ""
+        variants = [v.strip() for v in raw.replace("｜", "|").split("|") if v.strip()]
+        if not variants:
+            return ""
+        chosen = random.choice(variants)
+        try:
+            return chosen.format_map(_SafeFormatDict(kwargs))
+        except Exception:
+            return chosen
+
     def _strip_prefix(self, text: str) -> tuple[bool, str]:
         stripped = text.strip()
         for p in self.config_mgr.config.commands.prefixes:
@@ -84,33 +108,50 @@ class CommandRouter:
         if event.event_type != "message":
             return {"handled": False, "reason": "non_message"}
 
-        # Cache every incoming message so subsequent reply_to references can recover images/timestamps
+        # Cache every incoming message and observe active participants so new members/nicknames resolve
         self.cache_message(event)
+        if event.sender.user_id:
+            self.identity.observe_member(event.sender.user_id, event.sender.nickname)
+        for seg in event.at_segments():
+            if seg.user_id:
+                self.identity.observe_member(seg.user_id, seg.nickname)
 
-        # Governance pre-checks (skip quiet-hours/stale check only for manual simulator replay if explicitly bypassed)
+        # Governance pre-checks
         if not self.governance.check_and_mark_dedup(event.message_id):
             return {"handled": False, "reason": "duplicate_msg_id"}
-        if source != "simulator":
-            if self.governance.is_quiet_hours():
-                return {"handled": False, "reason": "quiet_hours"}
-            if self.governance.is_stale_message(event):
-                return {"handled": False, "reason": "stale_message"}
+        if source != "simulator" and self.governance.is_stale_message(event):
+            return {"handled": False, "reason": "stale_message"}
 
         raw_text = event.plain_text()
         if not raw_text:
             return {"handled": False, "reason": "empty_text"}
 
+        cmds_cfg = self.config_mgr.config.commands
+        replies_cfg = cmds_cfg.replies
+
         # 1. Reply-based record command (no prefix needed, matches configurable synonyms)
         if event.reply_to is not None:
             record_match = self._match_record_synonym(raw_text)
             if record_match is not None:
+                if source != "simulator" and self.governance.is_quiet_hours():
+                    if self.governance.should_send_quiet_notice(event.chat_id):
+                        q_msg = self._render_reply(replies_cfg.quiet_hours_notice)
+                        if q_msg:
+                            await self.bridge.send_text(event.chat_id, q_msg, source=source)
+                    return {"handled": False, "reason": "quiet_hours"}
                 if source != "simulator" and not self.governance.check_group_cooldown(event.chat_id):
+                    if self.governance.should_send_cooldown_notice(event.chat_id):
+                        c_msg = self._render_reply(replies_cfg.cooldown_notice)
+                        if c_msg:
+                            await self.bridge.send_text(event.chat_id, c_msg, source=source)
                     return {"handled": False, "reason": "group_cooldown"}
                 pure_image, remark = record_match
                 return await self._cmd_record(event, pure_image=pure_image, remark=remark, source=source)
 
         has_prefix, body = self._strip_prefix(raw_text)
         if not has_prefix or not body:
+            if source != "simulator" and self.governance.is_quiet_hours():
+                return {"handled": False, "reason": "quiet_hours"}
             return {"handled": False, "reason": "no_prefix"}
 
         parts = body.split(maxsplit=1)
@@ -118,28 +159,68 @@ class CommandRouter:
         cmd_lower = cmd.lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
 
-        custom_aliases = {a.strip().lower() for a in self.config_mgr.config.commands.custom_pool_aliases if a.strip()}
+        custom_aliases = self._alias_set(cmds_cfg.custom_pool_aliases)
+        add_coll_aliases = self._alias_set(cmds_cfg.add_collection_aliases)
+        query_aliases = self._alias_set(cmds_cfg.query_aliases)
+        remark_aliases = self._alias_set(cmds_cfg.remark_aliases)
+        delete_aliases = self._alias_set(cmds_cfg.delete_aliases)
+        random_aliases = self._alias_set(cmds_cfg.random_aliases)
+        daily_aliases = self._alias_set(cmds_cfg.daily_quote_aliases)
+        lb_aliases = self._alias_set(cmds_cfg.leaderboard_aliases)
+        help_aliases = self._alias_set(cmds_cfg.help_aliases)
+        quota_aliases = self._alias_set(cmds_cfg.quota_aliases)
+        meme_list_aliases = self._alias_set(cmds_cfg.meme_list_aliases)
+        random_meme_aliases = self._alias_set(cmds_cfg.random_meme_aliases)
+        explicit_meme_aliases = self._alias_set(cmds_cfg.explicit_meme_aliases)
+
         known_builtin = (
-            cmd in ("添加合集", "查询", "删除", "随机", "今日一典", "排行榜", "查余额", "查额度", "查限额", "随机表情", "表情")
-            or cmd_lower in ("help", "帮助", "表情列表", "表情list")
+            cmd_lower in add_coll_aliases
+            or cmd_lower in query_aliases
+            or cmd_lower in remark_aliases
+            or cmd_lower in delete_aliases
+            or cmd_lower in random_aliases
+            or cmd_lower in daily_aliases
+            or cmd_lower in lb_aliases
+            or cmd_lower in help_aliases
+            or cmd_lower in quota_aliases
+            or cmd_lower in meme_list_aliases
+            or cmd_lower in random_meme_aliases
+            or cmd_lower in explicit_meme_aliases
             or (cmd_lower in custom_aliases and not rest)
         )
         if not known_builtin and self.meme_service.match_template(cmd, exact_only=True) is None:
+            if source != "simulator" and self.governance.is_quiet_hours():
+                return {"handled": False, "reason": "quiet_hours"}
             return {"handled": False, "reason": "unmatched_direct_meme_silent"}
 
+        if source != "simulator" and self.governance.is_quiet_hours():
+            if self.governance.should_send_quiet_notice(event.chat_id):
+                q_msg = self._render_reply(replies_cfg.quiet_hours_notice)
+                if q_msg:
+                    await self.bridge.send_text(event.chat_id, q_msg, source=source)
+            return {"handled": False, "reason": "quiet_hours"}
+
         if source != "simulator" and not self.governance.check_group_cooldown(event.chat_id):
+            if self.governance.should_send_cooldown_notice(event.chat_id):
+                c_msg = self._render_reply(replies_cfg.cooldown_notice)
+                if c_msg:
+                    await self.bridge.send_text(event.chat_id, c_msg, source=source)
             return {"handled": False, "reason": "group_cooldown"}
 
         # 2. /添加合集 <名称或账号> (requires reply_to)
-        if cmd == "添加合集":
+        if cmd_lower in add_coll_aliases:
             return await self._cmd_add_collection(event, rest, source=source)
 
         # 3. /查询 <序号或关键词> [带头] [原图]
-        if cmd == "查询":
+        if cmd_lower in query_aliases:
             return await self._cmd_query(event, rest, source=source)
 
+        # 3b. /备注 [序号] <关键词1|关键词2> (overwrites remark)
+        if cmd_lower in remark_aliases:
+            return await self._cmd_remark(event, rest, source=source)
+
         # 4. /删除 <序号> (admin only)
-        if cmd == "删除":
+        if cmd_lower in delete_aliases:
             return await self._cmd_delete(event, rest, source=source)
 
         # 5. /随机图片, /随机照片, and configured custom_pool_aliases (HARD ISOLATION: custom pool ONLY)
@@ -147,36 +228,36 @@ class CommandRouter:
             return await self._cmd_random_custom_pool(event, source=source)
 
         # 6. /随机 or /随机 <合集名/账号/关键词> & /今日一典
-        if cmd == "随机":
+        if cmd_lower in random_aliases:
             if not rest:
                 return await self._cmd_random_quote_pool(event, source=source)
             return await self._cmd_random_collection(event, rest, source=source)
 
-        if cmd == "今日一典":
+        if cmd_lower in daily_aliases:
             return await self._cmd_daily_quote(event, source=source)
 
         # 7. /排行榜 [条数]
-        if cmd == "排行榜":
+        if cmd_lower in lb_aliases:
             return await self._cmd_leaderboard(event, rest, source=source)
 
         # 8. /help
-        if cmd_lower in ("help", "帮助"):
+        if cmd_lower in help_aliases:
             return await self._cmd_help(event, source=source)
 
         # 9. /查余额 / /查额度 / /查限额
-        if cmd in ("查余额", "查额度", "查限额"):
+        if cmd_lower in quota_aliases:
             return await self._cmd_quota(event, source=source)
 
         # 10. /表情列表 / /表情list
-        if cmd_lower in ("表情列表", "表情list"):
+        if cmd_lower in meme_list_aliases:
             return await self._cmd_meme_list(event, source=source)
 
         # 11. /随机表情 [账号...] [文字]
-        if cmd == "随机表情":
+        if cmd_lower in random_meme_aliases:
             return await self._cmd_random_meme(event, rest, source=source)
 
         # 12. /表情 <词> [账号...] [文字]
-        if cmd == "表情":
+        if cmd_lower in explicit_meme_aliases:
             return await self._cmd_explicit_meme(event, rest, source=source)
 
         # 13. Direct /<表情词> [账号...] [文字] (silent if unmatched!)
@@ -318,18 +399,37 @@ class CommandRouter:
                 return {"handled": True, "command": "record", "error": str(exc)}
 
             self.identity.rebuild_index()
+            replies_cfg = self.config_mgr.config.commands.replies
             merged_remark = (res.record.remark if res.record else clean_remark).strip()
             remark_hint = f"（备注：{merged_remark}）" if clean_remark and merged_remark else ""
             if res.status == "duplicate_exact":
-                msg = f"该图片已记录为 #{res.seq}（含典量 x{res.hit_count}）{remark_hint}。"
+                msg = self._render_reply(
+                    replies_cfg.record_image_duplicate,
+                    seq=res.seq,
+                    hits=res.hit_count,
+                    remark=merged_remark,
+                    remark_hint=remark_hint,
+                )
             elif res.status == "hd_replaced":
-                msg = f"检测到更清晰版本，已为 #{res.seq} 完成高清替换（含典量 x{res.hit_count}）{remark_hint}。"
+                msg = self._render_reply(
+                    replies_cfg.record_image_hd,
+                    seq=res.seq,
+                    hits=res.hit_count,
+                    remark=merged_remark,
+                    remark_hint=remark_hint,
+                )
             elif res.status == "similar_warning":
                 msg = f"疑似与 #{res.similar_seq} 相似，未重复入库；可发 /查询 {res.similar_seq} 查看。"
             else:
                 suffix = "（纯图片模式，后续默认直出原图）" if pure_image else ""
                 sim_hint = f"（提示：疑似与 #{res.similar_seq} 相似）" if res.similar_seq else ""
-                msg = f"已记录 #{res.seq}{suffix}{remark_hint}{sim_hint}"
+                base_msg = self._render_reply(
+                    replies_cfg.record_created,
+                    seq=res.seq,
+                    remark=merged_remark,
+                    remark_hint=remark_hint,
+                )
+                msg = f"{base_msg}{suffix}{sim_hint}"
             await self.bridge.send_text(event.chat_id, msg, source=source)
             return {"handled": True, "command": "record", "status": res.status, "seq": res.seq}
 
@@ -348,6 +448,7 @@ class CommandRouter:
             await self.bridge.send_text(event.chat_id, "未获取到被引用消息的文本或图片内容。", source=source)
             return {"handled": True, "command": "record", "status": "empty"}
 
+        replies_cfg = self.config_mgr.config.commands.replies
         if quoted["message_id"]:
             existing = self.repo.find_record_by_msg_id(quoted["message_id"])
             if existing is not None:
@@ -355,11 +456,14 @@ class CommandRouter:
                 if clean_remark:
                     existing = self.repo.append_remark(existing.seq, clean_remark) or existing
                 remark_hint = f"（备注：{existing.remark}）" if clean_remark and existing.remark else ""
-                await self.bridge.send_text(
-                    event.chat_id,
-                    f"该语录已记录为 #{existing.seq}（含典量 x{hits}）{remark_hint}。",
-                    source=source,
+                dup_msg = self._render_reply(
+                    replies_cfg.record_duplicate,
+                    seq=existing.seq,
+                    hits=hits,
+                    remark=existing.remark,
+                    remark_hint=remark_hint,
                 )
+                await self.bridge.send_text(event.chat_id, dup_msg, source=source)
                 return {"handled": True, "command": "record", "status": "duplicate_msg", "seq": existing.seq}
 
         rec = self.repo.create_record(
@@ -378,7 +482,13 @@ class CommandRouter:
         )
         self.identity.rebuild_index()
         remark_hint = f"（备注：{rec.remark}）" if rec.remark else ""
-        await self.bridge.send_text(event.chat_id, f"已记录 #{rec.seq}{remark_hint}", source=source)
+        created_msg = self._render_reply(
+            replies_cfg.record_created,
+            seq=rec.seq,
+            remark=rec.remark,
+            remark_hint=remark_hint,
+        )
+        await self.bridge.send_text(event.chat_id, created_msg, source=source)
         return {"handled": True, "command": "record", "status": "created", "seq": rec.seq}
 
     async def _send_record_output(
@@ -433,20 +543,68 @@ class CommandRouter:
             return {"handled": True, "command": "query", "seq": rec.seq}
 
         # Keyword / member lookup: randomly pick one matching record with day-based anti-repeat
-        sender_accounts = self.identity.get_group_members(query) if self.identity.is_known_account(query) else None
+        resolved_acct = self.identity.resolve_account_token(query)
+        sender_accounts = self.identity.get_group_members(resolved_acct) if resolved_acct else None
         chosen, match_count = self.repo.pick_random_record_for_query(
             query,
             sender_accounts=sender_accounts,
             **self._random_draw_kwargs(event.chat_id),
         )
         if not chosen:
-            await self.bridge.send_text(event.chat_id, f"未找到与「{query}」相关的语录。", source=source)
+            not_found_msg = self._render_reply(
+                self.config_mgr.config.commands.replies.query_not_found,
+                query=query,
+            )
+            await self.bridge.send_text(event.chat_id, not_found_msg, source=source)
             return {"handled": True, "command": "query", "status": "not_found"}
 
         await self._send_record_output(
             event.chat_id, chosen, force_card=force_card, original=original, source=source
         )
         return {"handled": True, "command": "query", "seq": chosen.seq, "match_count": match_count}
+
+    async def _cmd_remark(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
+        """Overwrite record remark: /备注 <序号> <关键词1|关键词2> (or reply to a recorded message)."""
+        clean_rest = (rest or "").strip()
+        seq: int | None = None
+        new_remark_raw = ""
+
+        seq_match = re.match(r"^#?(\d+)(?:\s+(.*))?$", clean_rest, re.DOTALL)
+        if seq_match:
+            seq = int(seq_match.group(1))
+            new_remark_raw = (seq_match.group(2) or "").strip()
+        elif event.reply_to is not None and event.reply_to.message_id:
+            linked = self.repo.find_record_by_msg_id(event.reply_to.message_id)
+            if linked is not None:
+                seq = linked.seq
+                new_remark_raw = clean_rest
+
+        if seq is None or not new_remark_raw:
+            await self.bridge.send_text(
+                event.chat_id,
+                "用法：/备注 <序号> <备注关键词（多个用 | 隔开）>；发送「清空」可清除备注。",
+                source=source,
+            )
+            return {"handled": True, "command": "remark", "status": "invalid"}
+
+        rec = self.repo.get_record(seq)
+        if rec is None:
+            await self.bridge.send_text(event.chat_id, f"未找到记录 #{seq}。", source=source)
+            return {"handled": True, "command": "remark", "status": "not_found"}
+
+        replies_cfg = self.config_mgr.config.commands.replies
+        if new_remark_raw in ("清空", "清除", "none", "-"):
+            updated = self.repo.set_remark(seq, "")
+            msg = self._render_reply(replies_cfg.remark_cleared, seq=seq)
+            await self.bridge.send_text(event.chat_id, msg, source=source)
+            return {"handled": True, "command": "remark", "status": "cleared", "seq": seq, "remark": updated.remark if updated else ""}
+
+        normalized = normalize_remark(new_remark_raw)
+        updated = self.repo.set_remark(seq, normalized)
+        final_remark = updated.remark if updated else normalized
+        msg = self._render_reply(replies_cfg.remark_updated, seq=seq, remark=final_remark)
+        await self.bridge.send_text(event.chat_id, msg, source=source)
+        return {"handled": True, "command": "remark", "status": "updated", "seq": seq, "remark": final_remark}
 
     async def _cmd_delete(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
         if not self.governance.is_admin(event.sender.user_id):
@@ -840,22 +998,26 @@ class CommandRouter:
             min_members=min_members,
             prefer_text=prefer_text,
         )
+        replies_cfg = self.config_mgr.config.commands.replies
         if not tpl:
             if min_members > 0:
                 max_cap = self.meme_service.max_enabled_member_capacity()
                 if max_cap > 0:
-                    await self.bridge.send_text(
-                        event.chat_id,
-                        f"当前可用表情模板中，没有支持至少 {min_members} 人的模板（当前最高支持 {max_cap} 人）。",
-                        source=source,
+                    no_cap_msg = self._render_reply(
+                        replies_cfg.random_meme_no_capacity,
+                        min_members=min_members,
+                        max_cap=max_cap,
                     )
+                    await self.bridge.send_text(event.chat_id, no_cap_msg, source=source)
                     return {"handled": True, "command": "random_meme", "status": "no_matching_capacity"}
             await self.bridge.send_text(event.chat_id, "暂无可用表情模板。", source=source)
             return {"handled": True, "command": "random_meme", "status": "empty"}
         res = await self._execute_meme(event, tpl.key, rest, source=source)
         if res.get("meme_key"):
             meme_name = tpl.keywords[0] if tpl.keywords else tpl.key
-            await self.bridge.send_text(event.chat_id, f"随机到了这个：{meme_name}", source=source)
+            picked_msg = self._render_reply(replies_cfg.random_meme_picked, meme_name=meme_name)
+            if picked_msg:
+                await self.bridge.send_text(event.chat_id, picked_msg, source=source)
         return res
 
     async def _cmd_explicit_meme(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
@@ -867,8 +1029,15 @@ class CommandRouter:
         args = parts[1] if len(parts) > 1 else ""
         tpl = self.meme_service.match_template(word)
         if not tpl:
-            await self.bridge.send_text(event.chat_id, f"未匹配到表情模板「{word}」。", source=source)
-            return {"handled": True, "command": "meme", "status": "not_found"}
+            replies_cfg = self.config_mgr.config.commands.replies
+            suggestions = self.meme_service.suggest_templates(word, limit=3)
+            if suggestions:
+                sug_text = "、".join(s.keywords[0] if s.keywords else s.key for s in suggestions)
+                msg = self._render_reply(replies_cfg.meme_not_found_suggest, word=word, suggestions=sug_text)
+            else:
+                msg = self._render_reply(replies_cfg.meme_not_found, word=word)
+            await self.bridge.send_text(event.chat_id, msg, source=source)
+            return {"handled": True, "command": "meme", "status": "not_found", "suggestions": [s.key for s in suggestions]}
         return await self._execute_meme(event, tpl.key, args, source=source)
 
     async def _cmd_direct_meme(self, event: BridgeEvent, word: str, rest: str, *, source: str) -> dict[str, Any]:
