@@ -761,7 +761,11 @@ class CommandRouter:
             self.governance.refund_meme_quota(event.sender.user_id, quota_token)
             await self.bridge.send_text(event.chat_id, f"生成表情失败：{exc}", source=source)
             return {"handled": True, "command": "meme", "error": str(exc)}
-        final_meme = await self.media_store.fit_outbound_image_async(out_path, exempt=False)
+        is_mirage_tpl = self.config_mgr.config.media.preserve_mirage_tank and (
+            "mirage" in tpl.key.lower()
+            or any(("幻影坦克" in kw or "灰幻" in kw) for kw in tpl.keywords)
+        )
+        final_meme = await self.media_store.fit_outbound_image_async(out_path, exempt=is_mirage_tpl)
         await self.bridge.send_image(event.chat_id, str(final_meme), source=source, meta={"meme": tpl.key})
         return {"handled": True, "command": "meme", "meme_key": tpl.key}
 
