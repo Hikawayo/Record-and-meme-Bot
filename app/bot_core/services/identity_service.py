@@ -78,6 +78,8 @@ class IdentityService:
         self._groups: dict[str, IdentityGroup] = {}
         self._member_to_root: dict[str, str] = {}
         self._display_names: dict[str, str] = {}
+        self._name_to_canonicals: dict[str, list[str]] = {}
+        self._observed_members: dict[str, str] = {}
         self.rebuild_index()
 
     def _compile_rules(self) -> None:
@@ -194,9 +196,11 @@ class IdentityService:
                             AvatarCandidate(account=acct, path=path, source="meme_avatars", width=w, height=h)
                         )
 
-        # 3. Scan DB accounts
+        # 3. Scan DB accounts & runtime-observed group members
         for raw_acct, name in self.repo.get_all_distinct_accounts():
             _register_account(raw_acct, name=name)
+        for obs_acct, obs_name in self._observed_members.items():
+            _register_account(obs_acct, name=obs_name)
 
         # 4. Merge accounts sharing the same wid
         for wid, accts in wid_to_accounts.items():
@@ -224,10 +228,23 @@ class IdentityService:
                 if root in groups:
                     groups[root].wids.add(wid)
 
+        name_to_canonicals: dict[str, list[str]] = {}
+        for root, grp in groups.items():
+            seen_names: set[str] = set()
+            candidates = [grp.display_name] + [display_names.get(m, "") for m in grp.members]
+            for nm in candidates:
+                key_nm = (nm or "").strip().lower()
+                if key_nm and key_nm not in seen_names:
+                    seen_names.add(key_nm)
+                    bucket = name_to_canonicals.setdefault(key_nm, [])
+                    if root not in bucket:
+                        bucket.append(root)
+
         self._uf = uf
         self._groups = groups
         self._member_to_root = member_to_root
         self._display_names = display_names
+        self._name_to_canonicals = name_to_canonicals
 
     def resolve_canonical(self, account: str) -> str:
         acct = self.clean_account(account)
@@ -254,6 +271,51 @@ class IdentityService:
         ca, cb = self.resolve_canonical(a), self.resolve_canonical(b)
         return bool(ca) and ca == cb
 
+    def observe_member(self, account: str, display_name: str = "") -> None:
+        """Register a live group participant in memory so unrecorded members & nicknames resolve immediately."""
+        acct = self.clean_account(account)
+        if not acct:
+            return
+        name = (display_name or "").strip()
+        if name:
+            self._observed_members[acct] = name
+        elif acct not in self._observed_members:
+            self._observed_members[acct] = ""
+
+        is_new_member = acct not in self._member_to_root
+        if is_new_member:
+            self._uf.find(acct)
+            stem = self.normalize_stem(acct)
+            root = self._member_to_root.get(stem) if stem and stem in self._member_to_root else ""
+            if root:
+                self._uf.union(acct, root)
+                root = self._uf.find(acct)
+            else:
+                if stem and stem != acct:
+                    self._uf.find(stem)
+                    self._uf.union(acct, stem)
+                root = self._uf.find(acct)
+            self._member_to_root[acct] = root
+            if stem:
+                self._member_to_root.setdefault(stem, root)
+            grp = self._groups.setdefault(root, IdentityGroup(canonical=root))
+            grp.members.add(acct)
+            if stem:
+                grp.members.add(stem)
+        else:
+            root = self._member_to_root[acct]
+            grp = self._groups.setdefault(root, IdentityGroup(canonical=root))
+
+        if name:
+            if acct not in self._display_names or not self._display_names[acct]:
+                self._display_names[acct] = name
+            if not grp.display_name:
+                grp.display_name = name
+            key_nm = name.lower()
+            bucket = self._name_to_canonicals.setdefault(key_nm, [])
+            if root not in bucket:
+                bucket.append(root)
+
     def is_known_account(self, token: str) -> bool:
         acct = self.clean_account(token)
         if not acct:
@@ -264,6 +326,18 @@ class IdentityService:
         if stem in self._member_to_root:
             return True
         return self.matches_account_rule(acct)
+
+    def resolve_account_token(self, token: str) -> str | None:
+        """Resolve an explicit account ID, @mention, or unique member nickname to a usable account identifier."""
+        raw = (token or "").strip().lstrip("@")
+        if not raw:
+            return None
+        if self.is_known_account(raw):
+            return self.clean_account(raw)
+        matches = self._name_to_canonicals.get(raw.lower())
+        if matches and len(matches) == 1:
+            return matches[0]
+        return None
 
     def get_display_name(self, account: str, fallback: str = "") -> str:
         acct = self.clean_account(account)

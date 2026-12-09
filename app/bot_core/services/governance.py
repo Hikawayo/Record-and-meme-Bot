@@ -43,6 +43,8 @@ class GovernanceService:
         self._seen_msg_ids: deque[str] = deque()
         self._seen_msg_set: set[str] = set()
         self._group_last_active: dict[str, float] = {}
+        self._group_last_cooldown_notice: dict[str, float] = {}
+        self._group_last_quiet_notice: dict[str, float] = {}
         self._meme_usage: dict[str, deque[float]] = {}
 
     def is_admin(self, user_id: str) -> bool:
@@ -112,6 +114,27 @@ class GovernanceService:
         if last > 0 and (now - last) < cooldown:
             return False
         self._group_last_active[group_id] = now
+        return True
+
+    def should_send_cooldown_notice(self, group_id: str) -> bool:
+        if not group_id:
+            return False
+        cooldown = max(1.0, float(self.config_mgr.config.governance.group_cooldown_seconds or 1.0))
+        now = time.monotonic()
+        last = self._group_last_cooldown_notice.get(group_id, 0.0)
+        if last > 0 and (now - last) < max(cooldown, 3.0):
+            return False
+        self._group_last_cooldown_notice[group_id] = now
+        return True
+
+    def should_send_quiet_notice(self, group_id: str) -> bool:
+        if not group_id:
+            return False
+        now = time.monotonic()
+        last = self._group_last_quiet_notice.get(group_id, 0.0)
+        if last > 0 and (now - last) < 60.0:
+            return False
+        self._group_last_quiet_notice[group_id] = now
         return True
 
     def _prune_user_quota(self, key: str, now: float) -> deque[float]:
