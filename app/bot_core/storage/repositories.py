@@ -272,12 +272,59 @@ class Repository:
                     orphans.append(fp)
             return orphans
 
+    def pick_random_record_for_query(
+        self,
+        keyword: str,
+        *,
+        sender_accounts: list[str] | None = None,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> tuple[RecordModel | None, int]:
+        """Pick a weighted anti-repeat random quote matching /查询 rules (sender/accounts + text content)."""
+        kw = (keyword or "").strip()
+        if not kw and not sender_accounts:
+            return None, 0
+        like = f"%{kw}%"
+        params: list[Any] = [like]
+        conds = ["sender_name LIKE ?"]
+        if sender_accounts:
+            placeholders = ",".join("?" for _ in sender_accounts)
+            conds.append(f"LOWER(sender) IN ({placeholders})")
+            params.extend(a.lower() for a in sender_accounts)
+        else:
+            conds.append("LOWER(sender) LIKE ?")
+            params.append(like.lower())
+        conds.append("(kind = 'text' AND content LIKE ?)")
+        params.append(like)
+
+        sql = f"SELECT seq FROM records WHERE {' OR '.join(conds)};"
+        with self.db.read() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        if not rows:
+            return None, 0
+        candidates = [("record", str(int(r["seq"]))) for r in rows]
+        picked = self.pick_weighted_candidate(
+            candidates,
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
+        if not picked:
+            return None, len(rows)
+        return self.get_record(int(picked[1])), len(rows)
+
     def pick_random_record_for_accounts(
         self,
         accounts: list[str],
         *,
         chat_id: str = "",
         avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
     ) -> RecordModel | None:
@@ -295,6 +342,7 @@ class Repository:
             candidates,
             chat_id=chat_id,
             avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
             unseen_weight=unseen_weight,
             staleness_days=staleness_days,
         )
@@ -308,6 +356,7 @@ class Repository:
         *,
         chat_id: str = "",
         avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
     ) -> RecordModel | None:
@@ -326,6 +375,7 @@ class Repository:
             candidates,
             chat_id=chat_id,
             avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
             unseen_weight=unseen_weight,
             staleness_days=staleness_days,
         )
@@ -440,21 +490,40 @@ class Repository:
                 "available_months": [str(r["month"]) for r in month_rows],
             }
 
-    def get_random_text_quote_for_accounts(self, accounts: list[str]) -> RecordModel | None:
-        """V1 micro-enhancement: pick random historical pure-text quote for equivalence group."""
+    def get_random_text_quote_for_accounts(
+        self,
+        accounts: list[str],
+        *,
+        chat_id: str = "",
+        avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
+        unseen_weight: float = 4.0,
+        staleness_days: float = 7.0,
+    ) -> RecordModel | None:
+        """Pick a weighted anti-repeat pure-text quote for equivalence group (tracks draw_history)."""
         if not accounts:
             return None
         placeholders = ",".join("?" for _ in accounts)
         with self.db.read() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 f"""
-                SELECT * FROM records
-                WHERE kind = 'text' AND TRIM(content) != '' AND LOWER(sender) IN ({placeholders})
-                ORDER BY RANDOM() LIMIT 1;
+                SELECT seq FROM records
+                WHERE kind = 'text' AND TRIM(content) != '' AND LOWER(sender) IN ({placeholders});
                 """,
                 [a.lower() for a in accounts],
-            ).fetchone()
-            return _row_to_record(row) if row else None
+            ).fetchall()
+        candidates = [("record", str(int(r["seq"]))) for r in rows]
+        picked = self.pick_weighted_candidate(
+            candidates,
+            chat_id=chat_id,
+            avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
+            unseen_weight=unseen_weight,
+            staleness_days=staleness_days,
+        )
+        if not picked:
+            return None
+        return self.get_record(int(picked[1]))
 
     def get_all_distinct_accounts(self) -> list[tuple[str, str]]:
         """Return (account, latest_name) pairs from records and collections for identity index."""
@@ -916,17 +985,19 @@ class Repository:
         *,
         chat_id: str = "",
         avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
         now_ts: float | None = None,
     ) -> tuple[str, str] | None:
-        """Pick one candidate using per-chat hard recent cooldown + unseen/staleness weighting.
+        """Pick one candidate using per-chat day-based & count-based cooldown + unseen/staleness weighting.
 
-        - Never-drawn items (draw_count == 0) receive `unseen_weight` (default 4.0).
-        - Previously drawn items decay by frequency `1 / (1 + 0.5 * draw_count)` and
-          gradually recover weight over `staleness_days` (up to 3x base).
+        - Items drawn within the last `avoid_recent_days` days are excluded first whenever
+          any older or never-drawn candidate exists in the pool.
         - Up to `min(avoid_recent, len(candidates) - 1)` most recently drawn items within
-          the current candidate pool are excluded so small pools cycle without immediate repeats.
+          the current candidate pool are also excluded as a sliding-window guard.
+        - If every candidate in a small pool was drawn within `avoid_recent_days`, falls back
+          gracefully to the least-recently-drawn candidates so small pools cycle cleanly.
         """
         unique_candidates: list[tuple[str, str]] = list(dict.fromkeys(candidates))
         if not unique_candidates:
@@ -958,8 +1029,18 @@ class Repository:
                     float(r["last_drawn_ts"] or 0.0),
                 )
 
+        recent_day_set: set[tuple[str, str]] = set()
+        days_limit = max(0.0, float(avoid_recent_days or 0.0))
+        if days_limit > 0.0:
+            cutoff_ts = now - days_limit * 86400.0
+            recent_day_set = {
+                c
+                for c in unique_candidates
+                if c in history and history[c][1] > 0.0 and history[c][1] >= cutoff_ts
+            }
+
         effective_avoid = min(max(0, int(avoid_recent)), len(unique_candidates) - 1)
-        recent_set: set[tuple[str, str]] = set()
+        recent_count_set: set[tuple[str, str]] = set()
         if effective_avoid > 0:
             drawn_in_pool = [
                 (history[c][1], c)
@@ -967,9 +1048,16 @@ class Repository:
                 if c in history and history[c][1] > 0
             ]
             drawn_in_pool.sort(key=lambda pair: pair[0], reverse=True)
-            recent_set = {c for _, c in drawn_in_pool[:effective_avoid]}
+            recent_count_set = {c for _, c in drawn_in_pool[:effective_avoid]}
 
-        eligible = [c for c in unique_candidates if c not in recent_set] or unique_candidates
+        eligible = [c for c in unique_candidates if c not in recent_day_set and c not in recent_count_set]
+        if not eligible:
+            eligible = [c for c in unique_candidates if c not in recent_day_set]
+        if not eligible:
+            eligible = [c for c in unique_candidates if c not in recent_count_set]
+        if not eligible:
+            min_ts = min(history.get(c, (0, 0.0))[1] for c in unique_candidates)
+            eligible = [c for c in unique_candidates if history.get(c, (0, 0.0))[1] <= min_ts]
 
         base_unseen = max(0.1, float(unseen_weight))
         stale_unit = max(0.1, float(staleness_days))
@@ -1020,6 +1108,7 @@ class Repository:
         *,
         chat_id: str = "",
         avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
     ) -> tuple[str, RecordModel | CollectionItemModel] | None:
@@ -1040,6 +1129,7 @@ class Repository:
             candidates,
             chat_id=chat_id,
             avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
             unseen_weight=unseen_weight,
             staleness_days=staleness_days,
         )
@@ -1056,6 +1146,7 @@ class Repository:
         *,
         chat_id: str = "",
         avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
     ) -> CollectionItemModel | None:
@@ -1074,6 +1165,7 @@ class Repository:
             candidates,
             chat_id=chat_id,
             avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
             unseen_weight=unseen_weight,
             staleness_days=staleness_days,
         )
@@ -1087,6 +1179,7 @@ class Repository:
         *,
         chat_id: str = "",
         avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
     ) -> CollectionItemModel | None:
@@ -1100,6 +1193,7 @@ class Repository:
             candidates,
             chat_id=chat_id,
             avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
             unseen_weight=unseen_weight,
             staleness_days=staleness_days,
         )
