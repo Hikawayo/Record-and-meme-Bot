@@ -629,6 +629,62 @@ class MediaStore:
             ext = f".{ext}"
         return (self.temp_dir / f"{prefix}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}{ext}").resolve()
 
+    @staticmethod
+    def _is_mirage_tank_image(img: Image.Image) -> bool:
+        """Detect static Mirage Tank (幻影坦克) images so outbound compression can exempt them.
+
+        Covers the three primary static Mirage Tank encodings:
+        1. Extreme PNG gAMA chunk dual-image tricks (gamma far from standard sRGB ~0.4545).
+        2. Semi-transparent RGBA/LA/PA Mirage Tanks with a large share of intermediate alpha (1..254).
+        3. Checkerboard binary-alpha Mirage Tanks with dense adjacent 0/255 alpha alternation.
+        """
+        gamma = img.info.get("gamma")
+        if isinstance(gamma, (int, float)) and (gamma < 0.15 or gamma > 1.5):
+            return True
+
+        has_alpha_channel = img.mode in ("RGBA", "LA", "PA") or ("transparency" in img.info)
+        if not has_alpha_channel:
+            return False
+
+        alpha = img.getchannel("A") if img.mode in ("RGBA", "LA") else img.convert("RGBA").getchannel("A")
+        hist = alpha.histogram()
+        total = sum(hist)
+        if total <= 0:
+            return False
+
+        semi_ratio = sum(hist[1:255]) / total
+        if semi_ratio >= 0.25:
+            return True
+
+        zero_ratio = hist[0] / total
+        full_ratio = hist[255] / total
+        if zero_ratio >= 0.15 and full_ratio >= 0.15:
+            w, h = alpha.size
+            cw = min(w, 128)
+            ch = min(h, 128)
+            if cw >= 4 and ch >= 4:
+                left = (w - cw) // 2
+                top = (h - ch) // 2
+                crop = alpha.crop((left, top, left + cw, top + ch))
+                raw = crop.tobytes()
+                transitions = 0
+                pairs = 0
+                for y in range(ch):
+                    row_off = y * cw
+                    for x in range(cw - 1):
+                        if abs(raw[row_off + x] - raw[row_off + x + 1]) >= 128:
+                            transitions += 1
+                        pairs += 1
+                    if y + 1 < ch:
+                        next_off = (y + 1) * cw
+                        for x in range(cw):
+                            if abs(raw[row_off + x] - raw[next_off + x]) >= 128:
+                                transitions += 1
+                            pairs += 1
+                if pairs > 0 and (transitions / pairs) >= 0.35:
+                    return True
+        return False
+
     def fit_outbound_image(
         self,
         source_path: Path | str,
@@ -657,6 +713,8 @@ class MediaStore:
                 if is_anim:
                     orig_w, orig_h = img.size
                 else:
+                    if media_cfg.preserve_mirage_tank and self._is_mirage_tank_image(img):
+                        return path.resolve()
                     frame0 = ImageOps.exif_transpose(img.copy())
                     orig_w, orig_h = frame0.size
 

@@ -112,6 +112,8 @@ custom_pool_aliases = ["随机图片", "随机照片"]
 leaderboard_default_limit = 10
 # 排行榜是否附带「热门含典量」榜（按 hit_count 排序）
 leaderboard_show_hits = true
+# 所有随机抽取（语录 / 查询 / 合集 / 表情模板 / 表情自动补语录）近期防重冷却天数（0 表示不按天过滤）
+random_avoid_recent_days = 3.0
 
 [identity]
 # 是否开启账号归一化正则管线
@@ -161,6 +163,8 @@ outbound_max_width = 480
 outbound_max_height = 560
 # 自定义合集（custom，如 /随机图片）是否豁免出口压缩（默认 true 不压缩）
 exempt_custom_collections = true
+# 自动识别静态幻影坦克图（半透明通道 / 棋盘格透明 / 特殊 Gamma 块）并豁免压缩，保留点开前后双图效果
+preserve_mirage_tank = true
 
 [card_renderer]
 # 自定义字体路径（留空时自动检测系统可用中文字体，如 msyh.ttc / NotoSansCJK）

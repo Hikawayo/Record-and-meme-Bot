@@ -54,6 +54,7 @@ interface ConfigData {
     custom_pool_aliases: string[];
     leaderboard_default_limit: number;
     leaderboard_show_hits: boolean;
+    random_avoid_recent_days?: number;
   };
   identity: {
     normalize_lowercase: boolean;
@@ -71,6 +72,7 @@ interface ConfigData {
     outbound_max_width: number;
     outbound_max_height: number;
     exempt_custom_collections: boolean;
+    preserve_mirage_tank?: boolean;
   };
   card_renderer: {
     image_max_width: number;
@@ -546,6 +548,34 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
             />
             <span>自定义合集图片豁免压缩（保留原分辨率发送）</span>
           </label>
+          <label className="a2ui-checkbox">
+            <input
+              type="checkbox"
+              checked={cfg.media?.preserve_mirage_tank ?? true}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  media: { ...cfg.media, preserve_mirage_tank: e.target.checked },
+                })
+              }
+            />
+            <span>自动识别静态幻影坦克并豁免压缩（保留点开前后双图效果）</span>
+          </label>
+          <div>
+            <label className="c-label">随机抽取按天防重冷却（天，0=不按天过滤；作用于语录/查询/合集/表情/自动补语录）</label>
+            <NumberInput
+              value={cfg.commands?.random_avoid_recent_days ?? 3}
+              min={0}
+              max={365}
+              fallback={3}
+              onCommit={(val) =>
+                setCfg({
+                  ...cfg,
+                  commands: { ...cfg.commands, random_avoid_recent_days: val },
+                })
+              }
+            />
+          </div>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div>
               <label className="c-label">动图输出格式</label>

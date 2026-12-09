@@ -400,18 +400,21 @@ class CommandRouter:
             )
             return {"handled": True, "command": "query", "seq": rec.seq}
 
-        # Keyword lookup (sender name / equivalence group accounts / pure-text content ONLY)
+        # Keyword / member lookup: randomly pick one matching record with day-based anti-repeat
         sender_accounts = self.identity.get_group_members(query) if self.identity.is_known_account(query) else None
-        matches = self.repo.search_records_for_query(query, sender_accounts=sender_accounts, limit=10)
-        if not matches:
+        chosen, match_count = self.repo.pick_random_record_for_query(
+            query,
+            sender_accounts=sender_accounts,
+            **self._random_draw_kwargs(event.chat_id),
+        )
+        if not chosen:
             await self.bridge.send_text(event.chat_id, f"未找到与「{query}」相关的语录。", source=source)
             return {"handled": True, "command": "query", "status": "not_found"}
 
-        chosen = matches[0]
         await self._send_record_output(
             event.chat_id, chosen, force_card=force_card, original=original, source=source
         )
-        return {"handled": True, "command": "query", "seq": chosen.seq, "match_count": len(matches)}
+        return {"handled": True, "command": "query", "seq": chosen.seq, "match_count": match_count}
 
     async def _cmd_delete(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
         if not self.governance.is_admin(event.sender.user_id):
@@ -474,6 +477,7 @@ class CommandRouter:
         return {
             "chat_id": chat_id,
             "avoid_recent": cmd_cfg.random_avoid_recent_window,
+            "avoid_recent_days": cmd_cfg.random_avoid_recent_days,
             "unseen_weight": cmd_cfg.random_unseen_weight,
             "staleness_days": cmd_cfg.random_staleness_days,
         }
@@ -751,6 +755,7 @@ class CommandRouter:
                 texts=parsed.texts,
                 options=parsed.options,
                 fallback_sender=event.sender.user_id,
+                chat_id=event.chat_id,
             )
         except Exception as exc:
             self.governance.refund_meme_quota(event.sender.user_id, quota_token)

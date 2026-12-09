@@ -239,6 +239,7 @@ class CollectionService:
         *,
         chat_id: str = "",
         avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
     ) -> tuple[str, RecordModel | CollectionItemModel] | None:
@@ -246,6 +247,7 @@ class CollectionService:
         return self.repo.pick_random_quote_pool(
             chat_id=chat_id,
             avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
             unseen_weight=unseen_weight,
             staleness_days=staleness_days,
         )
@@ -255,6 +257,7 @@ class CollectionService:
         *,
         chat_id: str = "",
         avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
     ) -> CollectionItemModel | None:
@@ -262,6 +265,7 @@ class CollectionService:
         return self.repo.pick_random_custom_pool(
             chat_id=chat_id,
             avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
             unseen_weight=unseen_weight,
             staleness_days=staleness_days,
         )
@@ -272,6 +276,7 @@ class CollectionService:
         *,
         chat_id: str = "",
         avoid_recent: int = 10,
+        avoid_recent_days: float = 0.0,
         unseen_weight: float = 4.0,
         staleness_days: float = 7.0,
     ) -> tuple[CollectionModel, CollectionItemModel | None] | None:
@@ -282,6 +287,7 @@ class CollectionService:
             coll.id,
             chat_id=chat_id,
             avoid_recent=avoid_recent,
+            avoid_recent_days=avoid_recent_days,
             unseen_weight=unseen_weight,
             staleness_days=staleness_days,
         )
