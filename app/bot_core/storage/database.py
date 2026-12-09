@@ -13,7 +13,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 LEGACY_TABLES = ("records", "collections", "collection_items", "collection_aliases", "image_hashes")
 
@@ -139,6 +139,9 @@ class Database:
                 if user_version < 3:
                     self._migrate_to_v3(tx)
                     tx.execute("PRAGMA user_version = 3;")
+                if user_version < 4:
+                    self._migrate_to_v4(tx)
+                    tx.execute("PRAGMA user_version = 4;")
 
     def _ensure_base_tables(self, conn: sqlite3.Connection) -> None:
         """Ensure all 5 legacy-compatible tables and auxiliary metadata tables exist."""
@@ -158,7 +161,8 @@ class Database:
                 recorder TEXT DEFAULT '',
                 recorder_name TEXT DEFAULT '',
                 no_card INTEGER DEFAULT 0,
-                hit_count INTEGER NOT NULL DEFAULT 1
+                hit_count INTEGER NOT NULL DEFAULT 1,
+                remark TEXT DEFAULT ''
             );
             """
         )
@@ -289,6 +293,13 @@ class Database:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_draw_history_chat_ts ON draw_history(chat_id, last_drawn_ts DESC);"
         )
+
+    def _migrate_to_v4(self, conn: sqlite3.Connection) -> None:
+        """Idempotent lossless migration v3 -> v4: add records.remark for searchable image/quote remarks."""
+        record_cols = self._table_columns(conn, "records")
+        if "remark" not in record_cols:
+            conn.execute("ALTER TABLE records ADD COLUMN remark TEXT DEFAULT '';")
+            logger.info("Added lossless column records.remark")
 
     def get_schema_version(self) -> int:
         with self.read() as conn:
