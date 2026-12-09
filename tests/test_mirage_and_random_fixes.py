@@ -280,3 +280,50 @@ async def test_multi_image_and_multi_text_universal_autofill(isolated_runtime) -
     assert len(filled) == 3
     assert len(set(filled)) == 3
     assert set(filled) == {"语录甲", "语录乙", "语录丙"}
+
+
+def test_optional_text_preserves_engine_name_and_name_slots_use_member_name(isolated_runtime):
+    """min_texts=0 templates must not be force-filled with quotes, and known name slots must use member display name."""
+    rt = isolated_runtime
+    rt.repo.create_record(content="语录一", sender="u201", sender_name="成员甲", group_id="g_name", kind="text")
+    rt.repo.create_record(content="语录二", sender="u202", sender_name="成员乙", group_id="g_name", kind="text")
+    rt.identity.rebuild_index()
+
+    # 1. Optional-text template with default_texts (min_texts=0, max_texts=1) stays empty so engine uses images[0].name / default
+    tpl_opt = MemeTemplateInfo(
+        key="police",
+        keywords=["出警"],
+        min_images=1,
+        max_images=1,
+        min_texts=0,
+        max_texts=1,
+        default_texts=["平安名すみれ"],
+    )
+    assert rt.meme_service.autofill_missing_texts(tpl_opt, [], ["u201"], chat_id="g_name") == []
+
+    # 2. certificate (min_texts=3): slot 0 is member display name, slots 1..2 are distinct quotes
+    tpl_cert = MemeTemplateInfo(
+        key="certificate",
+        keywords=["奖状", "证书"],
+        min_images=0,
+        max_images=0,
+        min_texts=3,
+        max_texts=4,
+        default_texts=["小王", "优秀学生", "一年一班"],
+    )
+    cert_texts = rt.meme_service.autofill_missing_texts(tpl_cert, [], ["u201"], chat_id="g_name")
+    assert len(cert_texts) == 3
+    assert cert_texts[0] == "成员甲"
+    assert set(cert_texts[1:]) == {"语录一", "语录二"}
+
+    # 3. admission_letter (min_texts=1): slot 0 is member display name
+    tpl_adm = MemeTemplateInfo(
+        key="admission_letter",
+        keywords=["录取通知书"],
+        min_images=0,
+        max_images=0,
+        min_texts=1,
+        max_texts=1,
+        default_texts=["KaedeharaLu"],
+    )
+    assert rt.meme_service.autofill_missing_texts(tpl_adm, [], ["u202"], chat_id="g_name") == ["成员乙"]

@@ -749,6 +749,24 @@ class MemeService:
         )
         return picked[1] if picked else random.choice(pool)
 
+    # Required-text templates (min_texts >= 1) whose specific text slot indices expect a member name rather than a quote
+    _NAME_TEXT_SLOTS: dict[str, frozenset[int]] = {
+        "certificate": frozenset({0}),
+        "admission_letter": frozenset({0}),
+        "fanatic": frozenset({0}),
+        "jinhsi": frozenset({0}),
+        "atri_pillow": frozenset({0}),
+        "bully_me": frozenset({0}),
+    }
+
+    @classmethod
+    def _get_name_text_slots(cls, tpl: MemeTemplateInfo) -> set[int]:
+        slots = set(cls._NAME_TEXT_SLOTS.get(tpl.key, frozenset()))
+        for opt in tpl.options:
+            if opt.name.lower() == "name" and "第一段文字" in (opt.description or ""):
+                slots.add(0)
+        return slots
+
     def autofill_missing_texts(
         self,
         tpl: MemeTemplateInfo,
@@ -757,28 +775,67 @@ class MemeService:
         *,
         chat_id: str = "",
     ) -> list[str]:
-        """Fill missing text slots (1 or multiple) with distinct anti-repeat quotes from target accounts or group pool."""
+        """Fill missing required text slots (min_texts >= 1) with member names (for name slots) or distinct anti-repeat quotes.
+
+        Templates with min_texts == 0 are left untouched so the meme engine can apply its native
+        images[0].name or built-in default text.
+        """
         if tpl.max_texts <= 0:
             return []
         out = list(texts)[: tpl.max_texts]
-        needed = max(tpl.min_texts, 1 if (tpl.max_texts > 0 and not out and tpl.default_texts) else 0)
+        needed = tpl.min_texts
         cfg = self.config_mgr.config
         if not cfg.meme_engine.autofill_quote_text or len(out) >= needed:
             return out[: tpl.max_texts]
 
+        name_slots = self._get_name_text_slots(tpl)
         used_seqs: set[int] = set()
-        # Pass 1: cycle through target accounts to pull distinct quotes for each slot
-        if target_accounts:
-            exhausted: set[str] = set()
-            cursor = 0
-            while len(out) < needed and len(exhausted) < len(target_accounts):
-                acct = target_accounts[cursor % len(target_accounts)]
-                cursor += 1
-                if acct in exhausted:
-                    continue
-                members = self.identity.get_group_members(acct)
-                quote = self.repo.get_random_text_quote_for_accounts(
-                    members,
+        exhausted_accounts: set[str] = set()
+        acct_cursor = 0
+        name_cursor = 0
+        global_exhausted = False
+
+        while len(out) < needed:
+            slot_idx = len(out)
+            if slot_idx in name_slots:
+                if target_accounts:
+                    acct = target_accounts[name_cursor % len(target_accounts)]
+                    name_cursor += 1
+                    disp = self.identity.get_display_name(acct, fallback=acct)
+                    if disp:
+                        out.append(disp)
+                        continue
+                fallback_name = tpl.default_texts[slot_idx] if slot_idx < len(tpl.default_texts) else "..."
+                out.append(fallback_name)
+                continue
+
+            picked_text = ""
+            # Pass 1: cycle through target accounts for distinct quotes
+            if target_accounts:
+                while len(exhausted_accounts) < len(target_accounts):
+                    acct = target_accounts[acct_cursor % len(target_accounts)]
+                    acct_cursor += 1
+                    if acct in exhausted_accounts:
+                        continue
+                    members = self.identity.get_group_members(acct)
+                    quote = self.repo.get_random_text_quote_for_accounts(
+                        members,
+                        chat_id=chat_id,
+                        avoid_recent=cfg.commands.random_avoid_recent_window,
+                        avoid_recent_days=cfg.commands.random_avoid_recent_days,
+                        unseen_weight=cfg.commands.random_unseen_weight,
+                        staleness_days=cfg.commands.random_staleness_days,
+                        exclude_seqs=used_seqs,
+                    )
+                    if quote and quote.content.strip():
+                        used_seqs.add(quote.seq)
+                        picked_text = quote.content.strip()[:60]
+                        break
+                    exhausted_accounts.add(acct)
+
+            # Pass 2: fall back to global group text quote pool
+            if not picked_text and not global_exhausted:
+                quote = self.repo.get_random_text_quote(
                     chat_id=chat_id,
                     avoid_recent=cfg.commands.random_avoid_recent_window,
                     avoid_recent_days=cfg.commands.random_avoid_recent_days,
@@ -788,34 +845,17 @@ class MemeService:
                 )
                 if quote and quote.content.strip():
                     used_seqs.add(quote.seq)
-                    out.append(quote.content.strip()[:60])
+                    picked_text = quote.content.strip()[:60]
                 else:
-                    exhausted.add(acct)
+                    global_exhausted = True
 
-        # Pass 2: if multi-text template still needs more lines, draw distinct quotes from global text pool
-        while len(out) < needed:
-            quote = self.repo.get_random_text_quote(
-                chat_id=chat_id,
-                avoid_recent=cfg.commands.random_avoid_recent_window,
-                avoid_recent_days=cfg.commands.random_avoid_recent_days,
-                unseen_weight=cfg.commands.random_unseen_weight,
-                staleness_days=cfg.commands.random_staleness_days,
-                exclude_seqs=used_seqs,
-            )
-            if quote and quote.content.strip():
-                used_seqs.add(quote.seq)
-                out.append(quote.content.strip()[:60])
-            else:
-                break
-
-        # Fall back to template defaults if DB has no more distinct quotes
-        idx = 0
-        while len(out) < tpl.min_texts:
-            if idx < len(tpl.default_texts):
-                out.append(tpl.default_texts[idx])
+            if picked_text:
+                out.append(picked_text)
+            elif slot_idx < len(tpl.default_texts):
+                out.append(tpl.default_texts[slot_idx])
             else:
                 out.append("...")
-            idx += 1
+
         return out[: tpl.max_texts]
 
     async def render_meme(
