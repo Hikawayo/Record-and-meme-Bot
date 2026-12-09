@@ -52,6 +52,33 @@ interface ConfigData {
     record_synonyms: string[];
     pure_image_keyword: string;
     custom_pool_aliases: string[];
+    query_aliases?: string[];
+    remark_aliases?: string[];
+    delete_aliases?: string[];
+    random_aliases?: string[];
+    daily_quote_aliases?: string[];
+    leaderboard_aliases?: string[];
+    help_aliases?: string[];
+    quota_aliases?: string[];
+    meme_list_aliases?: string[];
+    random_meme_aliases?: string[];
+    explicit_meme_aliases?: string[];
+    add_collection_aliases?: string[];
+    replies?: {
+      record_created: string;
+      record_duplicate: string;
+      record_image_duplicate: string;
+      record_image_hd: string;
+      remark_updated: string;
+      remark_cleared: string;
+      query_not_found: string;
+      meme_not_found: string;
+      meme_not_found_suggest: string;
+      random_meme_picked: string;
+      random_meme_no_capacity: string;
+      cooldown_notice: string;
+      quiet_hours_notice: string;
+    };
     leaderboard_default_limit: number;
     leaderboard_show_hits: boolean;
     random_avoid_recent_days?: number;
@@ -165,9 +192,43 @@ interface SettingsTabProps {
 
 const splitCsv = (s: string) =>
   s
-    .split(/[,，\n]/)
+    .split(/[,，|｜\n]/)
     .map((x) => x.trim())
     .filter(Boolean);
+
+const PipeListInput: React.FC<{
+  value: string[];
+  placeholder?: string;
+  onCommit: (next: string[]) => void;
+}> = ({ value, placeholder, onCommit }) => {
+  const joined = value.join(' | ');
+  const [draft, setDraft] = useState(joined);
+
+  useEffect(() => {
+    setDraft((prev) => {
+      const prevNorm = splitCsv(prev).join(' | ');
+      return prevNorm === joined ? prev : joined;
+    });
+  }, [joined]);
+
+  return (
+    <input
+      className="c-input"
+      value={draft}
+      placeholder={placeholder}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        onCommit(splitCsv(raw));
+      }}
+      onBlur={() => {
+        const parsed = splitCsv(draft);
+        setDraft(parsed.join(' | '));
+        onCommit(parsed);
+      }}
+    />
+  );
+};
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChanged }) => {
   const [cfg, setCfg] = useState<ConfigData | null>(null);
@@ -711,23 +772,233 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
           </div>
 
           <div>
-            <label className="c-label">自定义合集随机池触发别名（硬隔离 custom 池）</label>
-            <input
-              className="c-input"
-              value={cfg.commands.custom_pool_aliases.join(', ')}
-              onChange={(e) =>
-                setCfg({ ...cfg, commands: { ...cfg.commands, custom_pool_aliases: splitCsv(e.target.value) } })
+            <label className="c-label">自定义合集随机池触发别名（用 | 隔开，硬隔离 custom 池）</label>
+            <PipeListInput
+              value={cfg.commands.custom_pool_aliases}
+              placeholder="例如 随机图片 | 随机照片"
+              onCommit={(next) =>
+                setCfg({ ...cfg, commands: { ...cfg.commands, custom_pool_aliases: next } })
               }
             />
           </div>
 
           <div>
-            <label className="c-label">引用记录触发同义词</label>
+            <label className="c-label">引用记录触发同义词（用 | 隔开）</label>
+            <PipeListInput
+              value={cfg.commands.record_synonyms}
+              placeholder="例如 记录这个 | 记下这个 | 记录一下"
+              onCommit={(next) =>
+                setCfg({ ...cfg, commands: { ...cfg.commands, record_synonyms: next } })
+              }
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Configurable Command Aliases & Randomized Reply Templates */}
+      <div className="c-card a2ui-col">
+        <strong style={{ color: 'var(--ink-deep)' }}>指令触发词与随机回复话术配置（多条用 | 隔开）</strong>
+        <p className="muted" style={{ margin: '2px 0 8px', fontSize: 12 }}>
+          触发词和回复语句均支持使用 <code>|</code> 隔开多个候选项；回复语句每次触发时将随机抽取一条发送。
+        </p>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div>
+            <label className="c-label">指令前缀（用 | 隔开）</label>
+            <PipeListInput
+              value={cfg.commands.prefixes}
+              placeholder="/"
+              onCommit={(next) => setCfg({ ...cfg, commands: { ...cfg.commands, prefixes: next } })}
+            />
+          </div>
+          <div>
+            <label className="c-label">备注修改指令（支持 /备注 序号 关键词）</label>
+            <PipeListInput
+              value={cfg.commands.remark_aliases ?? ['备注', '改备注']}
+              placeholder="备注 | 改备注"
+              onCommit={(next) => setCfg({ ...cfg, commands: { ...cfg.commands, remark_aliases: next } })}
+            />
+          </div>
+          <div>
+            <label className="c-label">查询指令</label>
+            <PipeListInput
+              value={cfg.commands.query_aliases ?? ['查询']}
+              placeholder="查询"
+              onCommit={(next) => setCfg({ ...cfg, commands: { ...cfg.commands, query_aliases: next } })}
+            />
+          </div>
+          <div>
+            <label className="c-label">随机语录指令</label>
+            <PipeListInput
+              value={cfg.commands.random_aliases ?? ['随机']}
+              placeholder="随机"
+              onCommit={(next) => setCfg({ ...cfg, commands: { ...cfg.commands, random_aliases: next } })}
+            />
+          </div>
+          <div>
+            <label className="c-label">随机表情指令</label>
+            <PipeListInput
+              value={cfg.commands.random_meme_aliases ?? ['随机表情']}
+              placeholder="随机表情"
+              onCommit={(next) => setCfg({ ...cfg, commands: { ...cfg.commands, random_meme_aliases: next } })}
+            />
+          </div>
+          <div>
+            <label className="c-label">显式表情指令</label>
+            <PipeListInput
+              value={cfg.commands.explicit_meme_aliases ?? ['表情']}
+              placeholder="表情"
+              onCommit={(next) => setCfg({ ...cfg, commands: { ...cfg.commands, explicit_meme_aliases: next } })}
+            />
+          </div>
+          <div>
+            <label className="c-label">添加合集指令</label>
+            <PipeListInput
+              value={cfg.commands.add_collection_aliases ?? ['添加合集']}
+              placeholder="添加合集"
+              onCommit={(next) => setCfg({ ...cfg, commands: { ...cfg.commands, add_collection_aliases: next } })}
+            />
+          </div>
+          <div>
+            <label className="c-label">帮助指令</label>
+            <PipeListInput
+              value={cfg.commands.help_aliases ?? ['help', '帮助']}
+              placeholder="help | 帮助"
+              onCommit={(next) => setCfg({ ...cfg, commands: { ...cfg.commands, help_aliases: next } })}
+            />
+          </div>
+        </div>
+
+        <hr className="a2ui-divider" />
+        <strong style={{ color: 'var(--ink-deep)', fontSize: 13 }}>回复话术模板（支持用 | 隔开随机回复）</strong>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div>
+            <label className="c-label">记录成功（可用 {'{seq}'} {'{remark_hint}'}）</label>
             <input
               className="c-input"
-              value={cfg.commands.record_synonyms.join(', ')}
+              value={cfg.commands.replies?.record_created ?? '已记录 #{seq}{remark_hint}'}
               onChange={(e) =>
-                setCfg({ ...cfg, commands: { ...cfg.commands, record_synonyms: splitCsv(e.target.value) } })
+                setCfg({
+                  ...cfg,
+                  commands: {
+                    ...cfg.commands,
+                    replies: { ...(cfg.commands.replies as NonNullable<ConfigData['commands']['replies']>), record_created: e.target.value },
+                  },
+                })
+              }
+            />
+          </div>
+          <div>
+            <label className="c-label">重复文字语录（可用 {'{seq}'} {'{hits}'} {'{remark_hint}'}）</label>
+            <input
+              className="c-input"
+              value={cfg.commands.replies?.record_duplicate ?? '该语录已记录为 #{seq}（含典量 x{hits}）{remark_hint}。'}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  commands: {
+                    ...cfg.commands,
+                    replies: { ...(cfg.commands.replies as NonNullable<ConfigData['commands']['replies']>), record_duplicate: e.target.value },
+                  },
+                })
+              }
+            />
+          </div>
+          <div>
+            <label className="c-label">更新备注成功（可用 {'{seq}'} {'{remark}'}）</label>
+            <input
+              className="c-input"
+              value={cfg.commands.replies?.remark_updated ?? '已更新 #{seq} 的备注：{remark}'}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  commands: {
+                    ...cfg.commands,
+                    replies: { ...(cfg.commands.replies as NonNullable<ConfigData['commands']['replies']>), remark_updated: e.target.value },
+                  },
+                })
+              }
+            />
+          </div>
+          <div>
+            <label className="c-label">查询未命中（可用 {'{query}'}）</label>
+            <input
+              className="c-input"
+              value={cfg.commands.replies?.query_not_found ?? '未找到与「{query}」相关的语录。'}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  commands: {
+                    ...cfg.commands,
+                    replies: { ...(cfg.commands.replies as NonNullable<ConfigData['commands']['replies']>), query_not_found: e.target.value },
+                  },
+                })
+              }
+            />
+          </div>
+          <div>
+            <label className="c-label">表情未命中推荐（可用 {'{word}'} {'{suggestions}'}）</label>
+            <input
+              className="c-input"
+              value={cfg.commands.replies?.meme_not_found_suggest ?? '未匹配到表情模板「{word}」，你是不是想找：{suggestions}'}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  commands: {
+                    ...cfg.commands,
+                    replies: { ...(cfg.commands.replies as NonNullable<ConfigData['commands']['replies']>), meme_not_found_suggest: e.target.value },
+                  },
+                })
+              }
+            />
+          </div>
+          <div>
+            <label className="c-label">随机表情提示（可用 {'{meme_name}'}，留空则不发文字）</label>
+            <input
+              className="c-input"
+              value={cfg.commands.replies?.random_meme_picked ?? '随机到了这个：{meme_name}'}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  commands: {
+                    ...cfg.commands,
+                    replies: { ...(cfg.commands.replies as NonNullable<ConfigData['commands']['replies']>), random_meme_picked: e.target.value },
+                  },
+                })
+              }
+            />
+          </div>
+          <div>
+            <label className="c-label">冷却中提示（留空则静默）</label>
+            <input
+              className="c-input"
+              value={cfg.commands.replies?.cooldown_notice ?? '操作太快啦，请稍等几秒再试。'}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  commands: {
+                    ...cfg.commands,
+                    replies: { ...(cfg.commands.replies as NonNullable<ConfigData['commands']['replies']>), cooldown_notice: e.target.value },
+                  },
+                })
+              }
+            />
+          </div>
+          <div>
+            <label className="c-label">静默时段提示（留空则静默）</label>
+            <input
+              className="c-input"
+              value={cfg.commands.replies?.quiet_hours_notice ?? ''}
+              placeholder="留空则静默，例如：当前处于静默时段，暂不响应指令。"
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  commands: {
+                    ...cfg.commands,
+                    replies: { ...(cfg.commands.replies as NonNullable<ConfigData['commands']['replies']>), quiet_hours_notice: e.target.value },
+                  },
+                })
               }
             />
           </div>
