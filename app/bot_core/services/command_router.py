@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import re
@@ -57,6 +58,13 @@ class CommandRouter:
         self._recent_messages: OrderedDict[str, BridgeEvent] = OrderedDict()
         self._recent_images_by_name: OrderedDict[str, BridgeEvent] = OrderedDict()
         self._max_recent = 5000
+        self._pending_recall_tasks: set[asyncio.Task[Any]] = set()
+
+    def cancel_pending_recalls(self) -> None:
+        for task in list(self._pending_recall_tasks):
+            if not task.done():
+                task.cancel()
+        self._pending_recall_tasks.clear()
 
     def cache_message(self, event: BridgeEvent) -> None:
         if event.message_id:
@@ -431,6 +439,10 @@ class CommandRouter:
                 )
                 msg = f"{base_msg}{suffix}{sim_hint}"
             await self.bridge.send_text(event.chat_id, msg, source=source)
+            if res.status in ("created", "hd_replaced"):
+                rec_obj = res.record or self.repo.get_record(res.seq)
+                if rec_obj is not None:
+                    await self._send_record_preview_with_auto_recall(event.chat_id, rec_obj, source=source)
             return {"handled": True, "command": "record", "status": res.status, "seq": res.seq}
 
         # Never silently save an unresolved "[图片] filename.png" placeholder as a text quote!
@@ -489,6 +501,7 @@ class CommandRouter:
             remark_hint=remark_hint,
         )
         await self.bridge.send_text(event.chat_id, created_msg, source=source)
+        await self._send_record_preview_with_auto_recall(event.chat_id, rec, source=source)
         return {"handled": True, "command": "record", "status": "created", "seq": rec.seq}
 
     async def _send_record_output(
@@ -499,18 +512,70 @@ class CommandRouter:
         force_card: bool = False,
         original: bool = False,
         source: str = "bridge",
-    ) -> None:
+        need_id: bool = False,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> str:
         """Render and send a single image (never text+image spam to respect 6000ms pacing)."""
+        meta: dict[str, Any] = {"seq": rec.seq}
+        if extra_meta:
+            meta.update(extra_meta)
         if rec.kind == "image" and rec.no_card == 1 and not force_card:
             img_path = await self.media_store.ensure_sendable_image_async(rec.file_path, original=original)
             if img_path and img_path.exists():
-                await self.bridge.send_image(chat_id, str(img_path), source=source, meta={"seq": rec.seq})
-                return
+                return await self.bridge.send_image(
+                    chat_id, str(img_path), need_id=need_id, source=source, meta=meta
+                )
         card_path = await self.card_renderer.render_quote_card(
             rec, original_image=original, fit_outbound=not original
         )
         final_path = await self.media_store.fit_outbound_image_async(card_path, exempt=original)
-        await self.bridge.send_image(chat_id, str(final_path), source=source, meta={"seq": rec.seq})
+        return await self.bridge.send_image(
+            chat_id, str(final_path), need_id=need_id, source=source, meta=meta
+        )
+
+    async def _send_record_preview_with_auto_recall(
+        self,
+        chat_id: str,
+        rec: RecordModel,
+        *,
+        source: str = "bridge",
+    ) -> str:
+        cmds = self.config_mgr.config.commands
+        if not cmds.record_preview_enabled:
+            return ""
+        delay = max(0, int(cmds.record_preview_recall_seconds or 0))
+        try:
+            msg_id = await self._send_record_output(
+                chat_id,
+                rec,
+                source=source,
+                need_id=(delay > 0),
+                extra_meta={"record_preview": True, "auto_recall": delay > 0},
+            )
+        except Exception:
+            logger.exception("Failed to send record preview image for #%s", rec.seq)
+            return ""
+        if msg_id and delay > 0:
+            task = asyncio.create_task(self._delayed_recall_preview(chat_id, msg_id, delay, source))
+            self._pending_recall_tasks.add(task)
+            task.add_done_callback(self._pending_recall_tasks.discard)
+        return msg_id
+
+    async def _delayed_recall_preview(
+        self,
+        chat_id: str,
+        message_id: str,
+        delay: float,
+        source: str,
+    ) -> None:
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await self.bridge.recall(chat_id, message_id, source=source)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Auto-recall failed for record preview message %s", message_id)
 
     async def _cmd_query(self, event: BridgeEvent, rest: str, *, source: str) -> dict[str, Any]:
         tokens = rest.split()
