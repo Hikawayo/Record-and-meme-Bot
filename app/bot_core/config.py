@@ -128,6 +128,8 @@ class CommandsSection(BaseModel):
     explicit_meme_aliases: list[str] = Field(default_factory=lambda: ["表情"])
     add_collection_aliases: list[str] = Field(default_factory=lambda: ["添加合集"])
     replies: CommandRepliesSection = Field(default_factory=CommandRepliesSection)
+    record_preview_enabled: bool = True
+    record_preview_recall_seconds: int = 110
     leaderboard_default_limit: int = 10
     leaderboard_show_hits: bool = True
     # Weighted anti-repeat random draw settings

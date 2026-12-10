@@ -280,3 +280,122 @@ def test_web_admin_patch_remark_and_search(isolated_runtime, caplog):
     assert f"[AUDIT] role=guest" in audit_text and f"method=PATCH path=/api/records/{rec.seq}/remark status=403" in audit_text
     assert f"[AUDIT] remark_updated role=admin" in audit_text
     assert f"method=PATCH path=/api/records/{rec.seq}/remark status=200" in audit_text
+
+
+@pytest.mark.asyncio
+async def test_record_sends_preview_image_and_auto_recalls(isolated_runtime, monkeypatch):
+    import asyncio as _asyncio
+
+    rt = isolated_runtime
+    assert rt.config_mgr.config.commands.record_preview_enabled is True
+    assert rt.config_mgr.config.commands.record_preview_recall_seconds == 110
+
+    actions: list[OutboundAction] = []
+    slept_delays: list[float] = []
+    real_sleep = _asyncio.sleep
+
+    async def _fast_sleep(delay: float):
+        if delay >= 300:
+            await real_sleep(delay)
+            return
+        slept_delays.append(delay)
+        await real_sleep(0)
+
+    async def _capture(action: OutboundAction, _source: str, _wait: float) -> str:
+        actions.append(action)
+        if action.action == "send_image":
+            return "preview-msg-001"
+        return "text-msg-001"
+
+    monkeypatch.setattr("bot_core.services.command_router.asyncio.sleep", _fast_sleep)
+    rt.bridge.set_simulator_interceptor(_capture)
+    await rt.start()
+    try:
+        ev = _make_reply_event("记录这个", reply_msg_id="m-preview-1", reply_text="记成啥样我看看")
+        res = await rt.router.handle_event(ev, source="simulator")
+        assert res["status"] == "created"
+
+        # Allow the scheduled recall task to finish
+        for _ in range(5):
+            await real_sleep(0)
+
+        assert [a.action for a in actions] == ["send_text", "send_image", "recall"]
+        assert actions[1].need_id is True
+        assert actions[1].meta.get("record_preview") is True
+        assert actions[1].meta.get("auto_recall") is True
+        assert actions[2].message_id == "preview-msg-001"
+        assert slept_delays == [110]
+
+        # Duplicate recording should NOT send another preview image
+        actions.clear()
+        ev_dup = _make_reply_event("记录这个", cmd_msg_id="m-cmd-preview-dup", reply_msg_id="m-preview-1", reply_text="记成啥样我看看")
+        res_dup = await rt.router.handle_event(ev_dup, source="simulator")
+        assert res_dup["status"] == "duplicate_msg"
+        assert [a.action for a in actions] == ["send_text"]
+
+        # Disabling record_preview_enabled suppresses preview image
+        actions.clear()
+        rt.config_mgr.config.commands.record_preview_enabled = False
+        ev2 = _make_reply_event("记录这个", reply_msg_id="m-preview-2", reply_text="关闭预览时不发图")
+        res2 = await rt.router.handle_event(ev2, source="simulator")
+        assert res2["status"] == "created"
+        assert [a.action for a in actions] == ["send_text"]
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_record_with_pure_image_flag_upgrades_no_card(isolated_runtime, tmp_path: Path):
+    rt = isolated_runtime
+    rt.config_mgr.config.commands.record_preview_enabled = False
+    sent_texts: list[str] = []
+
+    async def _capture(action: OutboundAction, _source: str, _wait: float) -> str:
+        if action.action == "send_text":
+            sent_texts.append(action.text)
+        return "sim-msg-id"
+
+    rt.bridge.set_simulator_interceptor(_capture)
+    await rt.start()
+    try:
+        img = tmp_path / "upgrade_pure.png"
+        img.write_bytes(make_test_png(seed=77))
+
+        # 1. First record without pure_image flag -> no_card == 0
+        ev1 = _make_reply_event(
+            "记录这个",
+            cmd_msg_id="m-cmd-pure-1",
+            reply_msg_id="m-orig-pure-1",
+            reply_image_path=str(img),
+        )
+        res1 = await rt.router.handle_event(ev1, source="simulator")
+        assert res1["status"] == "created"
+        seq = res1["seq"]
+        assert rt.repo.get_record(seq).no_card == 0
+
+        # 2. Second record of the same image WITH pure_image flag -> upgrades no_card to 1
+        ev2 = _make_reply_event(
+            "记录这个 纯图片",
+            cmd_msg_id="m-cmd-pure-2",
+            reply_msg_id="m-orig-pure-1",
+            reply_image_path=str(img),
+        )
+        res2 = await rt.router.handle_event(ev2, source="simulator")
+        assert res2["status"] == "duplicate_exact"
+        assert res2["seq"] == seq
+        assert rt.repo.get_record(seq).no_card == 1
+        assert "已切换为纯图片模式" in sent_texts[-1]
+
+        # 3. Third record WITH pure_image flag when already pure -> stays 1 without duplicate upgrade notice
+        ev3 = _make_reply_event(
+            "记录这个 纯图片",
+            cmd_msg_id="m-cmd-pure-3",
+            reply_msg_id="m-orig-pure-1",
+            reply_image_path=str(img),
+        )
+        res3 = await rt.router.handle_event(ev3, source="simulator")
+        assert res3["status"] == "duplicate_exact"
+        assert rt.repo.get_record(seq).no_card == 1
+        assert "已切换为纯图片模式" not in sent_texts[-1]
+    finally:
+        await rt.stop()
