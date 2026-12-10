@@ -125,6 +125,7 @@ class IngestResult:
     phash_dist: int = 64
     dhash_dist: int = 64
     record: RecordModel | None = None
+    pure_image_upgraded: bool = False
 
 
 class MediaStore:
@@ -383,6 +384,10 @@ class MediaStore:
                     if remark.strip()
                     else self.repo.get_record(exact.seq)
                 )
+                pure_upgraded = False
+                if no_card and rec is not None and rec.no_card == 0:
+                    rec = self.repo.set_no_card(exact.seq, 1) or rec
+                    pure_upgraded = True
                 return IngestResult(
                     status="duplicate_exact",
                     seq=exact.seq,
@@ -391,6 +396,7 @@ class MediaStore:
                     phash_dist=0,
                     dhash_dist=0,
                     record=rec,
+                    pure_image_upgraded=pure_upgraded,
                 )
 
             # 2. Perceptual similarity scan (pHash / dHash, scoped to the same sender / equivalence group)
@@ -409,7 +415,9 @@ class MediaStore:
                     p_dist <= cfg.phash_replace_threshold or d_dist <= cfg.dhash_replace_threshold
                 )
                 if within_replace and self._is_better_quality(info, existing):
-                    return self._atomic_hd_replace(tmp_path, info, existing, p_dist, d_dist, remark=remark)
+                    return self._atomic_hd_replace(
+                        tmp_path, info, existing, p_dist, d_dist, remark=remark, no_card=no_card
+                    )
 
                 # Similar but NOT an HD upgrade
                 if cfg.similar_action == "warn_skip":
@@ -492,6 +500,7 @@ class MediaStore:
         p_dist: int,
         d_dist: int,
         remark: str = "",
+        no_card: int = 0,
     ) -> IngestResult:
         """Move verified temp file to formal images/, then atomically update records + collection_items + image_hashes."""
         final_name = f"img_hd_{existing.seq}_{uuid.uuid4().hex[:8]}{info.ext}"
@@ -528,6 +537,9 @@ class MediaStore:
                     ),
                     conn=tx,
                 )
+                pure_upgraded = bool(no_card and old_record is not None and old_record.no_card == 0)
+                if pure_upgraded:
+                    tx.execute("UPDATE records SET no_card = 1 WHERE seq = ?;", (existing.seq,))
                 if remark.strip():
                     self.repo.append_remark(existing.seq, remark, conn=tx)
                 hit_row = tx.execute("SELECT hit_count FROM records WHERE seq = ?;", (existing.seq,)).fetchone()
@@ -550,6 +562,7 @@ class MediaStore:
             phash_dist=p_dist,
             dhash_dist=d_dist,
             record=updated_rec,
+            pure_image_upgraded=pure_upgraded,
         )
 
     # ------------------------------------------------------------------

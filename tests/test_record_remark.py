@@ -342,3 +342,60 @@ async def test_record_sends_preview_image_and_auto_recalls(isolated_runtime, mon
         assert [a.action for a in actions] == ["send_text"]
     finally:
         await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_record_with_pure_image_flag_upgrades_no_card(isolated_runtime, tmp_path: Path):
+    rt = isolated_runtime
+    rt.config_mgr.config.commands.record_preview_enabled = False
+    sent_texts: list[str] = []
+
+    async def _capture(action: OutboundAction, _source: str, _wait: float) -> str:
+        if action.action == "send_text":
+            sent_texts.append(action.text)
+        return "sim-msg-id"
+
+    rt.bridge.set_simulator_interceptor(_capture)
+    await rt.start()
+    try:
+        img = tmp_path / "upgrade_pure.png"
+        img.write_bytes(make_test_png(seed=77))
+
+        # 1. First record without pure_image flag -> no_card == 0
+        ev1 = _make_reply_event(
+            "记录这个",
+            cmd_msg_id="m-cmd-pure-1",
+            reply_msg_id="m-orig-pure-1",
+            reply_image_path=str(img),
+        )
+        res1 = await rt.router.handle_event(ev1, source="simulator")
+        assert res1["status"] == "created"
+        seq = res1["seq"]
+        assert rt.repo.get_record(seq).no_card == 0
+
+        # 2. Second record of the same image WITH pure_image flag -> upgrades no_card to 1
+        ev2 = _make_reply_event(
+            "记录这个 纯图片",
+            cmd_msg_id="m-cmd-pure-2",
+            reply_msg_id="m-orig-pure-1",
+            reply_image_path=str(img),
+        )
+        res2 = await rt.router.handle_event(ev2, source="simulator")
+        assert res2["status"] == "duplicate_exact"
+        assert res2["seq"] == seq
+        assert rt.repo.get_record(seq).no_card == 1
+        assert "已切换为纯图片模式" in sent_texts[-1]
+
+        # 3. Third record WITH pure_image flag when already pure -> stays 1 without duplicate upgrade notice
+        ev3 = _make_reply_event(
+            "记录这个 纯图片",
+            cmd_msg_id="m-cmd-pure-3",
+            reply_msg_id="m-orig-pure-1",
+            reply_image_path=str(img),
+        )
+        res3 = await rt.router.handle_event(ev3, source="simulator")
+        assert res3["status"] == "duplicate_exact"
+        assert rt.repo.get_record(seq).no_card == 1
+        assert "已切换为纯图片模式" not in sent_texts[-1]
+    finally:
+        await rt.stop()
