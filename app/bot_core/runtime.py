@@ -92,6 +92,7 @@ class BotRuntime:
             except asyncio.CancelledError:
                 pass
             self._cleanup_task = None
+        self.router.cancel_pending_recalls()
         await self.bridge.stop()
         self.db.close()
         logger.info("BotRuntime stopped")

@@ -280,3 +280,65 @@ def test_web_admin_patch_remark_and_search(isolated_runtime, caplog):
     assert f"[AUDIT] role=guest" in audit_text and f"method=PATCH path=/api/records/{rec.seq}/remark status=403" in audit_text
     assert f"[AUDIT] remark_updated role=admin" in audit_text
     assert f"method=PATCH path=/api/records/{rec.seq}/remark status=200" in audit_text
+
+
+@pytest.mark.asyncio
+async def test_record_sends_preview_image_and_auto_recalls(isolated_runtime, monkeypatch):
+    import asyncio as _asyncio
+
+    rt = isolated_runtime
+    assert rt.config_mgr.config.commands.record_preview_enabled is True
+    assert rt.config_mgr.config.commands.record_preview_recall_seconds == 110
+
+    actions: list[OutboundAction] = []
+    slept_delays: list[float] = []
+    real_sleep = _asyncio.sleep
+
+    async def _fast_sleep(delay: float):
+        if delay >= 300:
+            await real_sleep(delay)
+            return
+        slept_delays.append(delay)
+        await real_sleep(0)
+
+    async def _capture(action: OutboundAction, _source: str, _wait: float) -> str:
+        actions.append(action)
+        if action.action == "send_image":
+            return "preview-msg-001"
+        return "text-msg-001"
+
+    monkeypatch.setattr("bot_core.services.command_router.asyncio.sleep", _fast_sleep)
+    rt.bridge.set_simulator_interceptor(_capture)
+    await rt.start()
+    try:
+        ev = _make_reply_event("记录这个", reply_msg_id="m-preview-1", reply_text="记成啥样我看看")
+        res = await rt.router.handle_event(ev, source="simulator")
+        assert res["status"] == "created"
+
+        # Allow the scheduled recall task to finish
+        for _ in range(5):
+            await real_sleep(0)
+
+        assert [a.action for a in actions] == ["send_text", "send_image", "recall"]
+        assert actions[1].need_id is True
+        assert actions[1].meta.get("record_preview") is True
+        assert actions[1].meta.get("auto_recall") is True
+        assert actions[2].message_id == "preview-msg-001"
+        assert slept_delays == [110]
+
+        # Duplicate recording should NOT send another preview image
+        actions.clear()
+        ev_dup = _make_reply_event("记录这个", cmd_msg_id="m-cmd-preview-dup", reply_msg_id="m-preview-1", reply_text="记成啥样我看看")
+        res_dup = await rt.router.handle_event(ev_dup, source="simulator")
+        assert res_dup["status"] == "duplicate_msg"
+        assert [a.action for a in actions] == ["send_text"]
+
+        # Disabling record_preview_enabled suppresses preview image
+        actions.clear()
+        rt.config_mgr.config.commands.record_preview_enabled = False
+        ev2 = _make_reply_event("记录这个", reply_msg_id="m-preview-2", reply_text="关闭预览时不发图")
+        res2 = await rt.router.handle_event(ev2, source="simulator")
+        assert res2["status"] == "created"
+        assert [a.action for a in actions] == ["send_text"]
+    finally:
+        await rt.stop()

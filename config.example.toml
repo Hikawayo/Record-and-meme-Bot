@@ -108,6 +108,9 @@ record_synonyms = [
 ]
 # 引用记录追加该关键词时标记 no_card=1（后续默认只发原图）
 pure_image_keyword = "纯图片"
+# 记录成功后是否自动发送预览图（语录卡/纯图），并在指定秒数后自动撤回（110 秒即 1 分 50 秒；0 表示不自动撤回）
+record_preview_enabled = true
+record_preview_recall_seconds = 110
 # 自定义合集池随机指令触发词（硬隔离：仅从 custom 合集抽图）
 custom_pool_aliases = ["随机图片", "随机照片"]
 # 排行榜默认展示条数
