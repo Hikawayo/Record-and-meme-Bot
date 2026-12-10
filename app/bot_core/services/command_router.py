@@ -410,21 +410,28 @@ class CommandRouter:
             replies_cfg = self.config_mgr.config.commands.replies
             merged_remark = (res.record.remark if res.record else clean_remark).strip()
             remark_hint = f"（备注：{merged_remark}）" if clean_remark and merged_remark else ""
+            pure_upgrade_hint = "（已切换为纯图片模式，后续默认直出原图）" if res.pure_image_upgraded else ""
             if res.status == "duplicate_exact":
-                msg = self._render_reply(
-                    replies_cfg.record_image_duplicate,
-                    seq=res.seq,
-                    hits=res.hit_count,
-                    remark=merged_remark,
-                    remark_hint=remark_hint,
+                msg = (
+                    self._render_reply(
+                        replies_cfg.record_image_duplicate,
+                        seq=res.seq,
+                        hits=res.hit_count,
+                        remark=merged_remark,
+                        remark_hint=remark_hint,
+                    )
+                    + pure_upgrade_hint
                 )
             elif res.status == "hd_replaced":
-                msg = self._render_reply(
-                    replies_cfg.record_image_hd,
-                    seq=res.seq,
-                    hits=res.hit_count,
-                    remark=merged_remark,
-                    remark_hint=remark_hint,
+                msg = (
+                    self._render_reply(
+                        replies_cfg.record_image_hd,
+                        seq=res.seq,
+                        hits=res.hit_count,
+                        remark=merged_remark,
+                        remark_hint=remark_hint,
+                    )
+                    + pure_upgrade_hint
                 )
             elif res.status == "similar_warning":
                 msg = f"疑似与 #{res.similar_seq} 相似，未重复入库；可发 /查询 {res.similar_seq} 查看。"
