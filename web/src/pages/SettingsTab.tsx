@@ -80,6 +80,8 @@ interface ConfigData {
       cooldown_notice: string;
       quiet_hours_notice: string;
     };
+    record_preview_enabled?: boolean;
+    record_preview_recall_seconds?: number;
     leaderboard_default_limit: number;
     leaderboard_show_hits: boolean;
     random_avoid_recent_days?: number;
@@ -805,6 +807,37 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
                 setCfg({ ...cfg, commands: { ...cfg.commands, record_synonyms: next } })
               }
             />
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, alignItems: 'center' }}>
+            <label className="a2ui-checkbox" style={{ paddingTop: 18 }}>
+              <input
+                type="checkbox"
+                checked={cfg.commands.record_preview_enabled ?? true}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    commands: { ...cfg.commands, record_preview_enabled: e.target.checked },
+                  })
+                }
+              />
+              <span>记录成功后自动发预览图</span>
+            </label>
+            <div>
+              <label className="c-label">预览图自动撤回(秒，0=不撤回)</label>
+              <NumberInput
+                value={cfg.commands.record_preview_recall_seconds ?? 110}
+                min={0}
+                max={300}
+                fallback={110}
+                onCommit={(val) =>
+                  setCfg({
+                    ...cfg,
+                    commands: { ...cfg.commands, record_preview_recall_seconds: val },
+                  })
+                }
+              />
+            </div>
           </div>
         </div>
       </div>
