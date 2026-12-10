@@ -106,3 +106,60 @@ async def test_three_hash_exact_dedup_and_atomic_hd_replacement(isolated_runtime
     assert rt.repo.get_image_hash_by_seq(res1.seq) is None
     assert rt.repo.list_collection_items(coll.id) == []
     assert rt.media_store.resolve_path(res_hd.file_path) is None
+
+
+@pytest.mark.asyncio
+async def test_dedup_is_scoped_per_sender_and_allows_different_members_same_image(isolated_runtime):
+    rt = isolated_runtime
+
+    img_bytes = make_test_png(160, 160, seed=42)
+
+    # 1. Alice sends the image -> created (#1)
+    res_alice = await rt.media_store.ingest_record_image(
+        raw_bytes=img_bytes,
+        filename_hint="meme.png",
+        sender="u001",
+        sender_name="Alice",
+        group_id="g1",
+    )
+    assert res_alice.status == "created"
+
+    # 2. Bob sends the exact same image -> ALSO created as a separate record (#2)
+    res_bob = await rt.media_store.ingest_record_image(
+        raw_bytes=img_bytes,
+        filename_hint="meme.png",
+        sender="u002",
+        sender_name="Bob",
+        group_id="g1",
+    )
+    assert res_bob.status == "created"
+    assert res_bob.seq != res_alice.seq
+    assert res_bob.file_path != res_alice.file_path
+
+    # 3. Charlie sends a higher-res version of the same image -> ALSO created (no cross-sender HD replace)
+    hd_bytes = make_test_png(480, 480, seed=42)
+    res_charlie = await rt.media_store.ingest_record_image(
+        raw_bytes=hd_bytes,
+        filename_hint="meme_hd.png",
+        sender="u003",
+        sender_name="Charlie",
+        group_id="g1",
+    )
+    assert res_charlie.status == "created"
+    assert res_charlie.seq not in (res_alice.seq, res_bob.seq)
+
+    # 4. Alice sends the exact same image again (different case / same equivalence group) -> deduplicated against Alice's #1
+    res_alice_dup = await rt.media_store.ingest_record_image(
+        raw_bytes=img_bytes,
+        filename_hint="meme_again.png",
+        sender="U001",
+        sender_name="Alice",
+        group_id="g1",
+    )
+    assert res_alice_dup.status == "duplicate_exact"
+    assert res_alice_dup.seq == res_alice.seq
+    assert res_alice_dup.hit_count == 2
+
+    # 5. Storage audit should NOT flag different senders' identical images as suspected duplicates
+    audit = rt.media_store.audit_storage()
+    assert audit["suspected_duplicates_count"] == 0

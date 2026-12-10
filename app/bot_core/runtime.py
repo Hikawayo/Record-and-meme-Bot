@@ -35,7 +35,7 @@ class BotRuntime:
         self.db = Database(self.config_mgr.db_path, backup_dir=self.config_mgr.backup_dir)
         self.repo = Repository(self.db)
         self.identity = IdentityService(self.config_mgr, self.repo)
-        self.media_store = MediaStore(self.config_mgr, self.db, self.repo)
+        self.media_store = MediaStore(self.config_mgr, self.db, self.repo, identity=self.identity)
         self.bridge = BridgeClient(self.config_mgr)
         self.governance = GovernanceService(self.config_mgr, self.identity, self.bridge)
         self.card_renderer = CardRenderer(self.config_mgr, self.identity, self.media_store)

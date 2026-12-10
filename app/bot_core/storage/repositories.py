@@ -727,14 +727,34 @@ class Repository:
     # Image hashes
     # ------------------------------------------------------------------
 
-    def get_image_hash_by_sha256(self, sha256: str) -> ImageHashModel | None:
+    def get_image_hash_by_sha256(
+        self,
+        sha256: str,
+        *,
+        sender_accounts: list[str] | None = None,
+    ) -> ImageHashModel | None:
         if not sha256:
             return None
         with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT * FROM image_hashes WHERE sha256 = ? ORDER BY seq ASC LIMIT 1;",
-                (sha256,),
-            ).fetchone()
+            if sender_accounts is not None:
+                clean_accts = [a.lower() for a in sender_accounts if a and a.strip()]
+                if not clean_accts:
+                    return None
+                placeholders = ",".join("?" for _ in clean_accts)
+                row = conn.execute(
+                    f"""
+                    SELECT h.* FROM image_hashes h
+                    JOIN records r ON r.seq = h.seq
+                    WHERE h.sha256 = ? AND LOWER(r.sender) IN ({placeholders})
+                    ORDER BY h.seq ASC LIMIT 1;
+                    """,
+                    [sha256, *clean_accts],
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM image_hashes WHERE sha256 = ? ORDER BY seq ASC LIMIT 1;",
+                    (sha256,),
+                ).fetchone()
             return _row_to_image_hash(row) if row else None
 
     def get_image_hash_by_seq(self, seq: int) -> ImageHashModel | None:
@@ -742,9 +762,28 @@ class Repository:
             row = conn.execute("SELECT * FROM image_hashes WHERE seq = ? LIMIT 1;", (seq,)).fetchone()
             return _row_to_image_hash(row) if row else None
 
-    def list_all_image_hashes(self) -> list[ImageHashModel]:
+    def list_all_image_hashes(
+        self,
+        *,
+        sender_accounts: list[str] | None = None,
+    ) -> list[ImageHashModel]:
         with self.db.read() as conn:
-            rows = conn.execute("SELECT * FROM image_hashes ORDER BY seq ASC;").fetchall()
+            if sender_accounts is not None:
+                clean_accts = [a.lower() for a in sender_accounts if a and a.strip()]
+                if not clean_accts:
+                    return []
+                placeholders = ",".join("?" for _ in clean_accts)
+                rows = conn.execute(
+                    f"""
+                    SELECT h.* FROM image_hashes h
+                    JOIN records r ON r.seq = h.seq
+                    WHERE LOWER(r.sender) IN ({placeholders})
+                    ORDER BY h.seq ASC;
+                    """,
+                    clean_accts,
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM image_hashes ORDER BY seq ASC;").fetchall()
             return [_row_to_image_hash(r) for r in rows]
 
     def upsert_image_hash(self, item: ImageHashModel, conn: sqlite3.Connection | None = None) -> None:

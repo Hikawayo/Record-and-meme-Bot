@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from PIL import Image, ImageFilter, ImageOps
@@ -22,6 +22,9 @@ from bot_core.config import ConfigManager
 from bot_core.models import ImageHashModel, RecordModel
 from bot_core.storage.database import Database, now_created_at
 from bot_core.storage.repositories import Repository
+
+if TYPE_CHECKING:
+    from bot_core.services.identity_service import IdentityService
 
 logger = logging.getLogger(__name__)
 
@@ -127,10 +130,37 @@ class IngestResult:
 class MediaStore:
     """Centralized media storage, path relocator, 3-hash atomic dedup, and thumbnail cache."""
 
-    def __init__(self, config_mgr: ConfigManager, db: Database, repo: Repository) -> None:
+    def __init__(
+        self,
+        config_mgr: ConfigManager,
+        db: Database,
+        repo: Repository,
+        identity: IdentityService | None = None,
+    ) -> None:
         self.config_mgr = config_mgr
         self.db = db
         self.repo = repo
+        self.identity = identity
+
+    def _resolve_dedup_sender_accounts(self, sender: str) -> list[str] | None:
+        """Return all equivalent account IDs for the same person; None if sender is empty."""
+        clean = (sender or "").strip()
+        if not clean:
+            return None
+        members: list[str] = []
+        if self.identity is not None:
+            members = list(self.identity.get_group_members(clean))
+        if clean.lower() not in {m.lower() for m in members}:
+            members.append(clean)
+        return members
+
+    def _canonical_sender_key(self, sender: str) -> str:
+        clean = (sender or "").strip()
+        if not clean:
+            return ""
+        if self.identity is not None:
+            return (self.identity.resolve_canonical(clean) or clean).lower()
+        return clean.lower()
 
     @property
     def data_dir(self) -> Path:
@@ -341,8 +371,10 @@ class MediaStore:
             info = await self.inspect_file_async(tmp_path)
             cfg = self.config_mgr.config.media
 
-            # 1. Exact SHA-256 duplicate
-            exact = self.repo.get_image_hash_by_sha256(info.sha256)
+            sender_accounts = self._resolve_dedup_sender_accounts(sender)
+
+            # 1. Exact SHA-256 duplicate (scoped to the same sender / equivalence group)
+            exact = self.repo.get_image_hash_by_sha256(info.sha256, sender_accounts=sender_accounts)
             if exact is not None:
                 tmp_path.unlink(missing_ok=True)
                 new_hits = self.repo.increment_hit_count(exact.seq)
@@ -361,9 +393,9 @@ class MediaStore:
                     record=rec,
                 )
 
-            # 2. Perceptual similarity scan (pHash / dHash)
+            # 2. Perceptual similarity scan (pHash / dHash, scoped to the same sender / equivalence group)
             best_match: tuple[int, int, ImageHashModel] | None = None
-            for existing in self.repo.list_all_image_hashes():
+            for existing in self.repo.list_all_image_hashes(sender_accounts=sender_accounts):
                 p_dist = hamming_distance(info.phash, existing.phash)
                 d_dist = hamming_distance(info.dhash, existing.dhash)
                 if p_dist <= cfg.phash_similar_threshold or d_dist <= cfg.dhash_similar_threshold:
@@ -899,14 +931,22 @@ class MediaStore:
 
         cfg = self.config_mgr.config.media
         hashes = self.repo.list_all_image_hashes()
+        sender_by_seq: dict[int, str] = {}
+        for h in hashes:
+            rec = self.repo.get_record(h.seq)
+            sender_by_seq[h.seq] = self._canonical_sender_key(rec.sender if rec else "")
         suspected_dups: list[dict[str, Any]] = []
         n = len(hashes)
         for i in range(n):
             if len(suspected_dups) >= 50:
                 break
             a = hashes[i]
+            sender_a = sender_by_seq.get(a.seq, "")
             for j in range(i + 1, n):
                 b = hashes[j]
+                sender_b = sender_by_seq.get(b.seq, "")
+                if sender_a and sender_b and sender_a != sender_b:
+                    continue
                 p_dist = hamming_distance(a.phash, b.phash)
                 d_dist = hamming_distance(a.dhash, b.dhash)
                 if p_dist <= cfg.phash_similar_threshold or d_dist <= cfg.dhash_similar_threshold:
