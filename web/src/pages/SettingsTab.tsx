@@ -24,6 +24,7 @@ interface ConfigData {
     host: string;
     port: number;
     auto_admin_on_loopback: boolean;
+    allow_guest_edit_remark?: boolean;
     allow_debug_quick_admin: boolean;
   };
   bridge: {
@@ -444,6 +445,19 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
                 }
               />
               <span>本机 127.0.0.1 自动管理员</span>
+            </label>
+            <label className="a2ui-checkbox">
+              <input
+                type="checkbox"
+                checked={cfg.web_admin?.allow_guest_edit_remark ?? true}
+                onChange={(e) =>
+                  setCfg({
+                    ...cfg,
+                    web_admin: { ...cfg.web_admin, allow_guest_edit_remark: e.target.checked },
+                  })
+                }
+              />
+              <span>允许访客编辑语录备注</span>
             </label>
           </div>
 
