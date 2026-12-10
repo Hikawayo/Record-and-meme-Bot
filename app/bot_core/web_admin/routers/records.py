@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/records", tags=["records"])
+audit_logger = logging.getLogger("bot_core.web_admin.audit")
 
 
 class BatchDeleteRequest(BaseModel):
@@ -104,11 +107,25 @@ async def toggle_no_card(request: Request, seq: int, body: NoCardUpdateRequest):
 
 @router.patch("/{seq}/remark")
 async def update_record_remark(request: Request, seq: int, body: RecordRemarkUpdateRequest):
-    request.app.state.auth.require_admin(request)
+    auth = request.app.state.auth
+    auth.require_remark_edit_permission(request)
     rt = request.app.state.runtime
+    existing = rt.repo.get_record(seq)
+    if not existing:
+        raise HTTPException(status_code=404, detail="记录不存在")
+    old_remark = existing.remark
     updated = rt.repo.set_remark(seq, body.remark)
     if not updated:
         raise HTTPException(status_code=404, detail="记录不存在")
+    role = "admin" if auth.is_admin(request) else "guest"
+    audit_logger.info(
+        "[AUDIT] remark_updated role=%s ip=%s seq=#%d old=%r new=%r",
+        role,
+        auth.client_ip(request),
+        seq,
+        old_remark,
+        updated.remark,
+    )
     return updated.model_dump()
 
 

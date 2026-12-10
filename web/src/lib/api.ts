@@ -3,6 +3,7 @@ export interface AuthStatus {
   is_admin: boolean;
   is_loopback?: boolean;
   auto_admin_loopback?: boolean;
+  allow_guest_edit_remark?: boolean;
   debug_mode: boolean;
   allow_debug_quick_admin: boolean;
 }

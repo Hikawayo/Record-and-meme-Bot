@@ -56,10 +56,11 @@ interface StatsData {
 
 interface RecordsTabProps {
   isAdmin: boolean;
+  canEditRemark?: boolean;
   onToast: (msg: string) => void;
 }
 
-export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
+export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, canEditRemark = isAdmin, onToast }) => {
   const [items, setItems] = useState<RecordItem[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -563,7 +564,7 @@ export const RecordsTab: React.FC<RecordsTabProps> = ({ isAdmin, onToast }) => {
                   {detail.image_hash.dhash}
                 </div>
               ) : null}
-              {isAdmin ? (
+              {canEditRemark ? (
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();

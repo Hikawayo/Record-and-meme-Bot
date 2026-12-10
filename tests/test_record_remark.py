@@ -217,7 +217,7 @@ def test_lossless_migration_v3_to_v4_adds_remark_column(tmp_path: Path):
         db.close()
 
 
-def test_web_admin_patch_remark_and_search(isolated_runtime):
+def test_web_admin_patch_remark_and_search(isolated_runtime, caplog):
     rt = isolated_runtime
     rec = rt.repo.create_record(
         content="[图片] old.png",
@@ -230,32 +230,53 @@ def test_web_admin_patch_remark_and_search(isolated_runtime):
     app = create_app(runtime=rt)
     client = TestClient(app)
 
-    # Unauthenticated PATCH must fail
-    resp_unauth = client.patch(f"/api/records/{rec.seq}/remark", json={"remark": "无权修改"})
-    assert resp_unauth.status_code in (401, 403)
+    # Default config allows guest remark editing and exposes the flag in /api/auth/status
+    st_default = client.get("/api/auth/status")
+    assert st_default.status_code == 200
+    assert st_default.json()["allow_guest_edit_remark"] is True
 
-    # Login as admin
-    admin_pwd = rt.config_mgr.config.web_admin.admin_password
-    login = client.post("/api/auth/login", json={"password": admin_pwd})
-    assert login.status_code == 200
+    with caplog.at_level("INFO", logger="bot_core.web_admin.audit"):
+        # Guest can edit remark when switch is enabled, and audit logs are recorded
+        r_guest = client.patch(f"/api/records/{rec.seq}/remark", json={"remark": "访客补充备注"})
+        assert r_guest.status_code == 200
+        assert r_guest.json()["remark"] == "访客补充备注"
 
-    # Add remark to an existing record that had none
-    r_add = client.patch(f"/api/records/{rec.seq}/remark", json={"remark": "补录表情包"})
-    assert r_add.status_code == 200
-    assert r_add.json()["remark"] == "补录表情包"
+        # Disable guest remark editing -> guest PATCH must fail with 403 and still be audited
+        rt.config_mgr.config.web_admin.allow_guest_edit_remark = False
+        st_off = client.get("/api/auth/status")
+        assert st_off.json()["allow_guest_edit_remark"] is False
+        resp_unauth = client.patch(f"/api/records/{rec.seq}/remark", json={"remark": "无权修改"})
+        assert resp_unauth.status_code == 403
 
-    # Search via Web API matches remark
-    r_list = client.get("/api/records", params={"keyword": "补录表情包"})
-    assert r_list.status_code == 200
-    assert [it["seq"] for it in r_list.json()["items"]] == [rec.seq]
+        # Login as admin
+        admin_pwd = rt.config_mgr.config.web_admin.admin_password
+        login = client.post("/api/auth/login", json={"password": admin_pwd})
+        assert login.status_code == 200
 
-    # Edit remark
-    r_edit = client.patch(f"/api/records/{rec.seq}/remark", json={"remark": "修正后的备注"})
-    assert r_edit.status_code == 200
-    assert r_edit.json()["remark"] == "修正后的备注"
+        # Admin can still edit remark even when guest editing is disabled
+        r_add = client.patch(f"/api/records/{rec.seq}/remark", json={"remark": "补录表情包"})
+        assert r_add.status_code == 200
+        assert r_add.json()["remark"] == "补录表情包"
 
-    # Delete / clear remark
-    r_del = client.patch(f"/api/records/{rec.seq}/remark", json={"remark": ""})
-    assert r_del.status_code == 200
-    assert r_del.json()["remark"] == ""
-    assert rt.repo.get_record(rec.seq).remark == ""
+        # Search via Web API matches remark
+        r_list = client.get("/api/records", params={"keyword": "补录表情包"})
+        assert r_list.status_code == 200
+        assert [it["seq"] for it in r_list.json()["items"]] == [rec.seq]
+
+        # Edit remark
+        r_edit = client.patch(f"/api/records/{rec.seq}/remark", json={"remark": "修正后的备注"})
+        assert r_edit.status_code == 200
+        assert r_edit.json()["remark"] == "修正后的备注"
+
+        # Delete / clear remark
+        r_del = client.patch(f"/api/records/{rec.seq}/remark", json={"remark": ""})
+        assert r_del.status_code == 200
+        assert r_del.json()["remark"] == ""
+        assert rt.repo.get_record(rec.seq).remark == ""
+
+    audit_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"[AUDIT] remark_updated role=guest" in audit_text
+    assert f"seq=#{rec.seq} old='' new='访客补充备注'" in audit_text
+    assert f"[AUDIT] role=guest" in audit_text and f"method=PATCH path=/api/records/{rec.seq}/remark status=403" in audit_text
+    assert f"[AUDIT] remark_updated role=admin" in audit_text
+    assert f"method=PATCH path=/api/records/{rec.seq}/remark status=200" in audit_text

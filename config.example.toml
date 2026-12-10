@@ -24,6 +24,8 @@ port = 8080
 admin_password = "change-me-in-data-config"
 # 本机 127.0.0.1 / localhost 访问自动授予管理员权限（无需每次登录，局域网其他 IP 仍为访客）
 auto_admin_on_loopback = true
+# 是否允许访客在 Web 后台编辑语录/图片备注（所有修改操作均会记录审计日志）
+allow_guest_edit_remark = true
 # 调试模式下是否允许一键本地管理员快捷登录
 allow_debug_quick_admin = true
 # 会话有效期（小时）

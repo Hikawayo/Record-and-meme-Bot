@@ -11,6 +11,7 @@ import { SimulatorTab } from './pages/SimulatorTab';
 const DEFAULT_AUTH: AuthStatus = {
   role: 'guest',
   is_admin: false,
+  allow_guest_edit_remark: false,
   debug_mode: false,
   allow_debug_quick_admin: false,
 };
@@ -62,7 +63,13 @@ export const App: React.FC = () => {
   const renderPage = () => {
     switch (activeTab) {
       case 'records':
-        return <RecordsTab isAdmin={auth.is_admin} onToast={showToast} />;
+        return (
+          <RecordsTab
+            isAdmin={auth.is_admin}
+            canEditRemark={auth.is_admin || Boolean(auth.allow_guest_edit_remark)}
+            onToast={showToast}
+          />
+        );
       case 'memes':
         return <MemesTab isAdmin={auth.is_admin} onToast={showToast} />;
       case 'collections':

@@ -30,6 +30,7 @@ class WebAdminSection(BaseModel):
     port: int = 8080
     admin_password: str = "change-me-in-data-config"
     auto_admin_on_loopback: bool = True
+    allow_guest_edit_remark: bool = True
     allow_debug_quick_admin: bool = True
     session_ttl_hours: int = 72
 

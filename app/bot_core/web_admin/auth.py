@@ -80,6 +80,16 @@ class AuthManager:
         if not self.is_admin(request):
             raise HTTPException(status_code=403, detail="需要管理员权限")
 
+    def can_edit_remark(self, request: Request) -> bool:
+        return self.is_admin(request) or bool(self.config_mgr.config.web_admin.allow_guest_edit_remark)
+
+    def require_remark_edit_permission(self, request: Request) -> None:
+        if self.is_admin(request):
+            return
+        if not self.config_mgr.config.web_admin.allow_guest_edit_remark:
+            raise HTTPException(status_code=403, detail="当前未开启访客编辑备注权限，需要管理员权限")
+        self.check_guest_rate_limit(request, "record_remark_edit", limit=20, window_seconds=60)
+
     @staticmethod
     def client_ip(request: Request) -> str:
         xff = request.headers.get("x-forwarded-for", "").strip()
@@ -130,6 +140,7 @@ class AuthManager:
             "is_admin": admin,
             "is_loopback": is_loopback,
             "auto_admin_loopback": auto_admin,
+            "allow_guest_edit_remark": bool(cfg.web_admin.allow_guest_edit_remark),
             "debug_mode": cfg.app.debug_mode,
             "allow_debug_quick_admin": self.can_use_debug_quick_admin(request),
         }

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,6 +16,9 @@ from bot_core import __version__
 from bot_core.runtime import BotRuntime
 from bot_core.web_admin.auth import AuthManager
 from bot_core.web_admin.routers import collections, health, media, memes, records, settings, simulator
+
+audit_logger = logging.getLogger("bot_core.web_admin.audit")
+MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 class LoginRequest(BaseModel):
@@ -46,6 +51,39 @@ def create_app(
     )
     app.state.runtime = rt
     app.state.auth = auth
+
+    @app.middleware("http")
+    async def audit_mutating_requests(request: Request, call_next):
+        if not request.url.path.startswith("/api/") or request.method not in MUTATING_HTTP_METHODS:
+            return await call_next(request)
+        start = time.perf_counter()
+        role = "admin" if auth.is_admin(request) else "guest"
+        ip = auth.client_ip(request)
+        try:
+            response = await call_next(request)
+        except Exception:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            audit_logger.warning(
+                "[AUDIT] role=%s ip=%s method=%s path=%s status=500 duration_ms=%.1f",
+                role,
+                ip,
+                request.method,
+                request.url.path,
+                elapsed_ms,
+            )
+            raise
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        log_fn = audit_logger.warning if response.status_code >= 400 else audit_logger.info
+        log_fn(
+            "[AUDIT] role=%s ip=%s method=%s path=%s status=%d duration_ms=%.1f",
+            role,
+            ip,
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+        return response
 
     # Auth endpoints
     @app.get("/api/auth/status")
