@@ -234,13 +234,25 @@ class CardRenderer:
         img_target_w = 0
         img_target_h = 0
 
+        media_cfg = self.config_mgr.config.media
+        use_dynamic_single_pass = (
+            fit_outbound and not original_image and media_cfg.outbound_compress_mode == "dynamic"
+        )
+        embedded_detail_score = 0.5
+
         if embedded_img is not None:
             ew, eh = embedded_img.size
-            max_img_w = max(80, cfg.image_max_width) if not original_image else min(960, max(cfg.image_max_width, ew))
-            max_img_h = max(80, cfg.image_max_height) if not original_image else min(960, max(cfg.image_max_height, eh))
-            scale = min(1.0, max_img_w / max(1, ew), max_img_h / max(1, eh))
-            img_target_w = max(1, int(ew * scale))
-            img_target_h = max(1, int(eh * scale))
+            if use_dynamic_single_pass:
+                embedded_detail_score = self.media_store.compute_detail_score(embedded_img)
+                img_target_w, img_target_h, _ = self.media_store.compute_dynamic_target_size(
+                    ew, eh, embedded_detail_score
+                )
+            else:
+                max_img_w = max(80, cfg.image_max_width) if not original_image else min(960, max(cfg.image_max_width, ew))
+                max_img_h = max(80, cfg.image_max_height) if not original_image else min(960, max(cfg.image_max_height, eh))
+                scale = min(1.0, max_img_w / max(1, ew), max_img_h / max(1, eh))
+                img_target_w = max(1, int(ew * scale))
+                img_target_h = max(1, int(eh * scale))
             # Image & GIF messages sit directly below the header without a speech bubble box
             bubble_w = img_target_w
             bubble_h = img_target_h
@@ -309,8 +321,7 @@ class CardRenderer:
             # Determine optional single-pass outbound dimensions so animated cards are never quantized twice
             out_w, out_h = canvas_w, canvas_h
             out_scale = 1.0
-            if fit_outbound and not original_image:
-                media_cfg = self.config_mgr.config.media
+            if fit_outbound and not original_image and not use_dynamic_single_pass:
                 max_ow = int(media_cfg.outbound_max_width or 0)
                 max_oh = int(media_cfg.outbound_max_height or 0)
                 sw = (max_ow / canvas_w) if (max_ow > 0 and canvas_w > max_ow) else 1.0
@@ -373,6 +384,15 @@ class CardRenderer:
             alpha = scaled.getchannel("A")
             combined_mask = Image.composite(alpha, Image.new("L", (img_target_w, img_target_h), 0), media_mask)
             base_canvas.paste(scaled, (img_x, img_y), combined_mask)
+
+        if use_dynamic_single_pass:
+            # Quote cards always contain crisp header/text; ensure >= 0.50 detail_score for 4:4:4 JPEG clarity
+            raw_bytes, ext = self.media_store.encode_best_opaque_bytes(
+                base_canvas, detail_score=max(embedded_detail_score, 0.50)
+            )
+            out_path = self.media_store.make_temp_output_path("card", ext)
+            out_path.write_bytes(raw_bytes)
+            return out_path
 
         out_path = self.media_store.make_temp_output_path("card", ".png")
         base_canvas.convert("RGB").save(out_path, format="PNG")
