@@ -181,7 +181,20 @@ class MediaSection(BaseModel):
     hd_area_ratio: float = 1.15
     hd_size_ratio: float = 1.25
     similar_action: Literal["warn_skip", "warn_save"] = "warn_skip"
-    # Unified outbound image compression limits (0 = unlimited). Applies to quote cards & memes.
+    # Outbound compression mode: "dynamic" (adaptive area + content complexity) or "fixed" (legacy WxH box)
+    outbound_compress_mode: Literal["dynamic", "fixed"] = "dynamic"
+    # Dynamic mode pixel area budget (simple flat memes -> min_area; dense-text/high-detail -> max_area)
+    outbound_dynamic_min_area: int = 115_000
+    outbound_dynamic_max_area: int = 380_000
+    # Dynamic mode readability short-side floor (px) for tall/wide images, interpolated by detail_score
+    outbound_dynamic_readable_min: int = 260
+    outbound_dynamic_readable_max: int = 560
+    # Hard safety cap on longest side in dynamic mode (px, 0 = unlimited)
+    outbound_dynamic_max_long_side: int = 2200
+    # Opaque static image volume optimization: auto-pick smaller of adaptive JPEG vs optimized PNG
+    outbound_optimize_opaque: bool = True
+    outbound_jpeg_quality: int = 84
+    # Legacy fixed-box outbound image compression limits (0 = unlimited). Used when outbound_compress_mode == "fixed".
     outbound_max_width: int = 480
     outbound_max_height: int = 560
     # Exempt custom collections (e.g. /随机图片) from outbound image compression by default

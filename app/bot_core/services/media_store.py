@@ -748,16 +748,148 @@ class MediaStore:
             return True
         return False
 
+    @staticmethod
+    def compute_detail_score(img: Image.Image) -> float:
+        """Estimate high-frequency detail & text density in [0.0, 1.0].
+
+        Scales probe by short_side (capped at 360px) rather than max_side so ultra-tall
+        or ultra-wide screenshots preserve thin CJK/Latin text strokes before measurement.
+        """
+        w, h = img.size
+        if w <= 0 or h <= 0:
+            return 0.5
+        short_side = min(w, h)
+        if short_side > 360:
+            s = 360.0 / short_side
+            probe = img.convert("L").resize(
+                (max(16, int(round(w * s))), max(16, int(round(h * s)))),
+                Image.Resampling.BILINEAR,
+            )
+        else:
+            probe = img.convert("L")
+
+        pw, ph = probe.size
+        if ph > 900:
+            y0 = (ph - 900) // 2
+            probe = probe.crop((0, y0, pw, y0 + 900))
+            pw, ph = probe.size
+        elif pw > 900:
+            x0 = (pw - 900) // 2
+            probe = probe.crop((x0, 0, x0 + 900, ph))
+            pw, ph = probe.size
+
+        blurred = probe.filter(ImageFilter.GaussianBlur(radius=1.1))
+        p_bytes = probe.tobytes()
+        b_bytes = blurred.tobytes()
+        total = len(p_bytes)
+        if total == 0:
+            return 0.5
+
+        fine_mask = [1 if abs(a - b) >= 14 else 0 for a, b in zip(p_bytes, b_bytes)]
+        fine_ratio = sum(fine_mask) / total
+
+        gx, gy = 8, 8
+        bw = max(1, pw // gx)
+        bh = max(1, ph // gy)
+        dense_blocks = 0
+        total_blocks = 0
+        for by in range(gy):
+            y0 = by * bh
+            y1 = ph if by == gy - 1 else min(ph, (by + 1) * bh)
+            if y0 >= y1:
+                continue
+            for bx in range(gx):
+                x0 = bx * bw
+                x1 = pw if bx == gx - 1 else min(pw, (bx + 1) * bw)
+                if x0 >= x1:
+                    continue
+                total_blocks += 1
+                cnt = 0
+                area_b = (y1 - y0) * (x1 - x0)
+                for y in range(y0, y1):
+                    off = y * pw
+                    cnt += sum(fine_mask[off + x0 : off + x1])
+                if cnt / max(1, area_b) >= 0.12:
+                    dense_blocks += 1
+
+        block_ratio = dense_blocks / max(1, total_blocks)
+        score = 0.50 * min(1.0, fine_ratio / 0.20) + 0.50 * min(1.0, block_ratio / 0.65)
+        return max(0.0, min(1.0, score))
+
+    def compute_dynamic_target_size(self, w: int, h: int, detail_score: float) -> tuple[int, int, float]:
+        """Compute adaptive target (width, height, scale) from geometry & detail_score."""
+        media_cfg = self.config_mgr.config.media
+        min_area = max(40_000, int(media_cfg.outbound_dynamic_min_area or 115_000))
+        max_area = max(min_area, int(media_cfg.outbound_dynamic_max_area or 380_000))
+        min_readable_low = max(120, int(media_cfg.outbound_dynamic_readable_min or 260))
+        min_readable_high = max(min_readable_low, int(media_cfg.outbound_dynamic_readable_max or 560))
+        max_long_side = int(media_cfg.outbound_dynamic_max_long_side or 0)
+        min_protect_side = min(240, min_readable_low)
+
+        short_side = min(w, h)
+        long_side = max(w, h)
+        if short_side <= min_protect_side and (max_long_side <= 0 or long_side <= max_long_side):
+            return w, h, 1.0
+
+        score = max(0.0, min(1.0, float(detail_score)))
+        area = w * h
+        target_pixels = min_area + score * (max_area - min_area)
+        min_readable_short = min_readable_low + score * (min_readable_high - min_readable_low)
+
+        if area > target_pixels:
+            scale = math.sqrt(target_pixels / area)
+        else:
+            gentle = 0.72 + 0.28 * score
+            scale = min(1.0, gentle)
+            if short_side * scale < min_protect_side:
+                scale = min(1.0, min_protect_side / max(1, short_side))
+
+        if short_side > min_readable_short:
+            floor_scale = min_readable_short / max(1, short_side)
+            scale = max(scale, min(1.0, floor_scale))
+
+        if max_long_side > 0 and long_side * scale > max_long_side:
+            scale = max_long_side / max(1, long_side)
+
+        if scale >= 0.96:
+            return w, h, 1.0
+
+        tw = max(1, int(round(w * scale)))
+        th = max(1, int(round(h * scale)))
+        return tw, th, scale
+
+    def encode_best_opaque_bytes(self, img: Image.Image, *, detail_score: float = 0.5) -> tuple[bytes, str]:
+        """Encode an opaque static image as whichever is smaller: adaptive JPEG or optimized PNG."""
+        media_cfg = self.config_mgr.config.media
+        rgb = img.convert("RGB")
+        buf_png = BytesIO()
+        rgb.save(buf_png, format="PNG", optimize=True)
+        png_bytes = buf_png.getvalue()
+
+        if not media_cfg.outbound_optimize_opaque:
+            return png_bytes, ".png"
+
+        quality = max(50, min(98, int(media_cfg.outbound_jpeg_quality or 84)))
+        subsampling = 0 if detail_score >= 0.45 else 2
+        buf_jpg = BytesIO()
+        rgb.save(buf_jpg, format="JPEG", quality=quality, subsampling=subsampling, optimize=True)
+        jpg_bytes = buf_jpg.getvalue()
+
+        if len(jpg_bytes) <= len(png_bytes):
+            return jpg_bytes, ".jpg"
+        return png_bytes, ".png"
+
     def fit_outbound_image(
         self,
         source_path: Path | str,
         *,
         exempt: bool = False,
     ) -> Path:
-        """Apply unified outbound max_width / max_height compression to the ENTIRE outgoing image.
+        """Apply unified outbound image compression (dynamic adaptive or legacy fixed box).
 
-        Preserves aspect ratio using pure high-quality Lanczos resampling (no aggressive sharpening halos),
-        and preserves multi-frame animation for GIF/WebP (high-fidelity per-frame Octree GIF or 24-bit WebP).
+        Preserves aspect ratio using Lanczos resampling, preserves alpha transparency and
+        multi-frame animation for GIF/WebP, exempts Mirage Tanks, and optimizes opaque static
+        image size (adaptive JPEG vs optimized PNG) with an anti-bloat guard.
         """
         path = Path(source_path)
         if exempt or not path.exists():
@@ -765,30 +897,43 @@ class MediaStore:
 
         media_cfg = self.config_mgr.config.media
         card_cfg = self.config_mgr.config.card_renderer
+        mode = media_cfg.outbound_compress_mode
         max_w = int(media_cfg.outbound_max_width or 0)
         max_h = int(media_cfg.outbound_max_height or 0)
-        if max_w <= 0 and max_h <= 0:
+        if mode == "fixed" and max_w <= 0 and max_h <= 0:
             return path.resolve()
 
         try:
+            orig_file_size = path.stat().st_size
             with Image.open(path) as img:
                 is_anim = getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1
                 if media_cfg.preserve_mirage_tank and self._is_mirage_tank_image(img):
                     return path.resolve()
                 if is_anim:
                     orig_w, orig_h = img.size
+                    probe_frame = img.convert("RGB")
                 else:
                     frame0 = ImageOps.exif_transpose(img.copy())
                     orig_w, orig_h = frame0.size
+                    probe_frame = frame0
 
-                scale_w = (max_w / orig_w) if (max_w > 0 and orig_w > max_w) else 1.0
-                scale_h = (max_h / orig_h) if (max_h > 0 and orig_h > max_h) else 1.0
-                scale = min(scale_w, scale_h)
-                if scale >= 1.0:
-                    return path.resolve()
+                detail_score = 0.5
+                exceeded_hard_cap = False
+                if mode == "dynamic":
+                    detail_score = self.compute_detail_score(probe_frame)
+                    tw, th, scale = self.compute_dynamic_target_size(orig_w, orig_h, detail_score)
+                    max_long = int(media_cfg.outbound_dynamic_max_long_side or 0)
+                    exceeded_hard_cap = max_long > 0 and max(orig_w, orig_h) > max_long
+                else:
+                    scale_w = (max_w / orig_w) if (max_w > 0 and orig_w > max_w) else 1.0
+                    scale_h = (max_h / orig_h) if (max_h > 0 and orig_h > max_h) else 1.0
+                    scale = min(scale_w, scale_h)
+                    if scale >= 1.0:
+                        return path.resolve()
+                    tw = max(1, int(round(orig_w * scale)))
+                    th = max(1, int(round(orig_h * scale)))
+                    exceeded_hard_cap = True
 
-                tw = max(1, int(round(orig_w * scale)))
-                th = max(1, int(round(orig_h * scale)))
                 def _has_alpha(im: Image.Image) -> bool:
                     if im.mode not in ("RGBA", "LA", "PA"):
                         return False
@@ -796,6 +941,8 @@ class MediaStore:
                     return lo < 255
 
                 def _scale_frame(src: Image.Image) -> Image.Image:
+                    if scale >= 1.0:
+                        return src.copy()
                     rgba = src.convert("RGBA")
                     resized = rgba.resize((tw, th), Image.Resampling.LANCZOS)
                     if _has_alpha(resized):
@@ -831,6 +978,8 @@ class MediaStore:
                     return p_frame
 
                 if is_anim:
+                    if scale >= 1.0:
+                        return path.resolve()
                     n_frames = getattr(img, "n_frames", 1)
                     max_frames = max(2, card_cfg.max_animated_frames)
                     step = max(1, n_frames // max_frames)
@@ -876,11 +1025,19 @@ class MediaStore:
                     return out
 
                 scaled = _scale_frame(frame0)
-                out = self.make_temp_output_path("out_fit", ".png")
                 if _has_alpha(scaled):
-                    scaled.save(out, format="PNG")
-                else:
-                    scaled.convert("RGB").save(out, format="PNG")
+                    if scale >= 1.0:
+                        return path.resolve()
+                    out = self.make_temp_output_path("out_fit", ".png")
+                    scaled.save(out, format="PNG", optimize=True)
+                    return out
+
+                best_bytes, ext = self.encode_best_opaque_bytes(scaled, detail_score=detail_score)
+                # Anti-bloat guard: never inflate tiny flat-color images that are within safe bounds
+                if not exceeded_hard_cap and len(best_bytes) >= orig_file_size:
+                    return path.resolve()
+                out = self.make_temp_output_path("out_fit", ext)
+                out.write_bytes(best_bytes)
                 return out
         except Exception:
             logger.exception("fit_outbound_image failed for %s; falling back to original", path)

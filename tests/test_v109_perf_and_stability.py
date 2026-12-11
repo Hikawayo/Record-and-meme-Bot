@@ -15,7 +15,7 @@ from tests.conftest import make_test_gif, make_test_png
 def test_animated_quote_card_single_pass_outbound_fit(isolated_runtime):
     """Animated GIF quote card rendered with fit_outbound=True should already fit outbound limits."""
     rt = isolated_runtime
-    rt.config_mgr.update({"media": {"outbound_max_width": 260, "outbound_max_height": 280}}, backup=False)
+    rt.config_mgr.update({"media": {"outbound_compress_mode": "fixed", "outbound_max_width": 260, "outbound_max_height": 280}}, backup=False)
 
     async def _run():
         gif_bytes = make_test_gif(400, 400)

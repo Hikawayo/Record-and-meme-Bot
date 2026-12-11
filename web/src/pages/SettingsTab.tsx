@@ -99,6 +99,14 @@ interface ConfigData {
     phash_similar_threshold: number;
     dhash_similar_threshold: number;
     similar_action: 'warn_skip' | 'warn_save';
+    outbound_compress_mode?: 'dynamic' | 'fixed';
+    outbound_dynamic_min_area?: number;
+    outbound_dynamic_max_area?: number;
+    outbound_dynamic_readable_min?: number;
+    outbound_dynamic_readable_max?: number;
+    outbound_dynamic_max_long_side?: number;
+    outbound_optimize_opaque?: boolean;
+    outbound_jpeg_quality?: number;
     outbound_max_width: number;
     outbound_max_height: number;
     exempt_custom_collections: boolean;
@@ -582,36 +590,117 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
           <strong style={{ color: 'var(--ink-deep)' }}>出口整图压缩与动图设置（作用于语录卡与表情包，帮助卡恒豁免）</strong>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div>
-              <label className="c-label">出口整图最大宽度 (px，0=不限)</label>
-              <NumberInput
-                value={cfg.media?.outbound_max_width ?? 320}
-                min={0}
-                max={2000}
-                fallback={320}
-                onCommit={(val) =>
+              <label className="c-label">压缩模式</label>
+              <select
+                className="c-input"
+                value={cfg.media?.outbound_compress_mode ?? 'dynamic'}
+                onChange={(e) =>
                   setCfg({
                     ...cfg,
-                    media: { ...cfg.media, outbound_max_width: val },
+                    media: { ...cfg.media, outbound_compress_mode: e.target.value as 'dynamic' | 'fixed' },
                   })
                 }
-              />
+              >
+                <option value="dynamic">动态自适应（按清晰度与文字密度，推荐）</option>
+                <option value="fixed">固定宽高框（传统模式）</option>
+              </select>
             </div>
             <div>
-              <label className="c-label">出口整图最大高度 (px，0=不限)</label>
+              <label className="c-label">非透明静态图 JPEG 质量 (50~98)</label>
               <NumberInput
-                value={cfg.media?.outbound_max_height ?? 360}
-                min={0}
-                max={2000}
-                fallback={360}
+                value={cfg.media?.outbound_jpeg_quality ?? 84}
+                min={50}
+                max={98}
+                fallback={84}
                 onCommit={(val) =>
                   setCfg({
                     ...cfg,
-                    media: { ...cfg.media, outbound_max_height: val },
+                    media: { ...cfg.media, outbound_jpeg_quality: val },
                   })
                 }
               />
             </div>
           </div>
+          {(cfg.media?.outbound_compress_mode ?? 'dynamic') === 'dynamic' ? (
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div>
+                <label className="c-label">长图保底阅读短边上限 (px)</label>
+                <NumberInput
+                  value={cfg.media?.outbound_dynamic_readable_max ?? 560}
+                  min={260}
+                  max={1200}
+                  fallback={560}
+                  onCommit={(val) =>
+                    setCfg({
+                      ...cfg,
+                      media: { ...cfg.media, outbound_dynamic_readable_max: val },
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label className="c-label">单边安全上限 (px，0=不限)</label>
+                <NumberInput
+                  value={cfg.media?.outbound_dynamic_max_long_side ?? 2200}
+                  min={0}
+                  max={6000}
+                  fallback={2200}
+                  onCommit={(val) =>
+                    setCfg({
+                      ...cfg,
+                      media: { ...cfg.media, outbound_dynamic_max_long_side: val },
+                    })
+                  }
+                />
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div>
+                <label className="c-label">出口整图最大宽度 (px，0=不限)</label>
+                <NumberInput
+                  value={cfg.media?.outbound_max_width ?? 480}
+                  min={0}
+                  max={2000}
+                  fallback={480}
+                  onCommit={(val) =>
+                    setCfg({
+                      ...cfg,
+                      media: { ...cfg.media, outbound_max_width: val },
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label className="c-label">出口整图最大高度 (px，0=不限)</label>
+                <NumberInput
+                  value={cfg.media?.outbound_max_height ?? 560}
+                  min={0}
+                  max={2000}
+                  fallback={560}
+                  onCommit={(val) =>
+                    setCfg({
+                      ...cfg,
+                      media: { ...cfg.media, outbound_max_height: val },
+                    })
+                  }
+                />
+              </div>
+            </div>
+          )}
+          <label className="a2ui-checkbox">
+            <input
+              type="checkbox"
+              checked={cfg.media?.outbound_optimize_opaque ?? true}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  media: { ...cfg.media, outbound_optimize_opaque: e.target.checked },
+                })
+              }
+            />
+            <span>非透明静态图自动体积优化（JPEG 与 PNG 择小输出，防反向膨胀）</span>
+          </label>
           <label className="a2ui-checkbox">
             <input
               type="checkbox"
