@@ -535,7 +535,10 @@ class CommandRouter:
         card_path = await self.card_renderer.render_quote_card(
             rec, original_image=original, fit_outbound=not original
         )
-        final_path = await self.media_store.fit_outbound_image_async(card_path, exempt=original)
+        if original or self.config_mgr.config.media.outbound_compress_mode == "dynamic":
+            final_path = card_path
+        else:
+            final_path = await self.media_store.fit_outbound_image_async(card_path, exempt=False)
         return await self.bridge.send_image(
             chat_id, str(final_path), need_id=need_id, source=source, meta=meta
         )
@@ -731,7 +734,10 @@ class CommandRouter:
             file_path=item.file_path,
         )
         card = await self.card_renderer.render_quote_card(pseudo, fit_outbound=not is_custom_exempt)
-        final_card = await self.media_store.fit_outbound_image_async(card, exempt=is_custom_exempt)
+        if is_custom_exempt or self.config_mgr.config.media.outbound_compress_mode == "dynamic":
+            final_card = card
+        else:
+            final_card = await self.media_store.fit_outbound_image_async(card, exempt=False)
         await self.bridge.send_image(chat_id, str(final_card), source=source, meta={"coll_id": item.coll_id})
 
     def _random_draw_kwargs(self, chat_id: str) -> dict[str, Any]:
