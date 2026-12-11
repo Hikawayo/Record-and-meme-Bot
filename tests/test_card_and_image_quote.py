@@ -158,6 +158,7 @@ async def test_outbound_whole_image_compression_and_exemptions(isolated_runtime)
     rt.config_mgr.update(
         {
             "media": {
+                "outbound_compress_mode": "fixed",
                 "outbound_max_width": 250,
                 "outbound_max_height": 260,
                 "exempt_custom_collections": True,
@@ -233,6 +234,7 @@ def test_outbound_compression_preserves_alpha_transparency_for_png_and_gif(isola
     from PIL import Image, ImageDraw
 
     rt = isolated_runtime
+    rt.config_mgr.config.media.outbound_compress_mode = "fixed"
     rt.config_mgr.config.media.outbound_max_width = 200
     rt.config_mgr.config.media.outbound_max_height = 200
 

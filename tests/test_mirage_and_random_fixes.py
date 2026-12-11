@@ -28,6 +28,7 @@ def _inject_png_gamma(png_bytes: bytes, gamma: float) -> bytes:
 
 def test_mirage_tank_exempted_while_normal_images_still_compressed(isolated_runtime, tmp_path: Path) -> None:
     rt = isolated_runtime
+    rt.config_mgr.config.media.outbound_compress_mode = "fixed"
     rt.config_mgr.config.media.outbound_max_width = 320
     rt.config_mgr.config.media.outbound_max_height = 360
     rt.config_mgr.config.media.preserve_mirage_tank = True
@@ -205,6 +206,7 @@ async def test_day_based_anti_repeat_and_query_random_and_autofill(isolated_runt
 def test_miragetank_rs_rgb_checkerboard_high_contrast_detected(isolated_runtime, tmp_path: Path) -> None:
     """Reproduce meme-emoji miragetank.rs on white-bg B&W inputs where alpha semi_ratio == 0."""
     rt = isolated_runtime
+    rt.config_mgr.config.media.outbound_compress_mode = "fixed"
     rt.config_mgr.config.media.outbound_max_width = 320
     rt.config_mgr.config.media.outbound_max_height = 360
     rt.config_mgr.config.media.preserve_mirage_tank = True

@@ -163,7 +163,20 @@ hd_area_ratio = 1.15
 hd_size_ratio = 1.25
 # 相似但未触发高清替换时的处理：warn_skip（仅提示疑似相似不重复入库）或 warn_save
 similar_action = "warn_skip"
-# 出口整图最大宽度与最大高度（像素，0 表示不限制；作用于发出的语录卡与表情包，帮助卡片恒豁免）
+# 出口图片压缩模式："dynamic"（动态自适应，按清晰度/文字密度与宽高比计算目标尺寸，推荐）或 "fixed"（传统固定宽高框）
+outbound_compress_mode = "dynamic"
+# 动态模式像素面积预算：简单平涂表情包向 min_area 压缩，密集文字/高清图最高保留至 max_area
+outbound_dynamic_min_area = 115000
+outbound_dynamic_max_area = 380000
+# 动态模式长图/宽图短边保底阅读宽度区间（像素），按画面细节密度自动插值，防止长图文字糊掉
+outbound_dynamic_readable_min = 260
+outbound_dynamic_readable_max = 560
+# 动态模式单边安全上限（像素，0 表示不限制）
+outbound_dynamic_max_long_side = 2200
+# 非透明静态图自动体积优化：在自适应 JPEG（文字图 4:4:4 / 表情图 4:2:0）与优化 PNG 间择小输出，防反向膨胀
+outbound_optimize_opaque = true
+outbound_jpeg_quality = 84
+# 传统固定模式最大宽度与最大高度（像素，0 表示不限制；仅 outbound_compress_mode = "fixed" 时生效）
 outbound_max_width = 480
 outbound_max_height = 560
 # 自定义合集（custom，如 /随机图片）是否豁免出口压缩（默认 true 不压缩）
