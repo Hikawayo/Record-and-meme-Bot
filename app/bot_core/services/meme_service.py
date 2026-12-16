@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import random
+import re
 import shlex
 import time
 import zipfile
@@ -21,7 +22,7 @@ import httpx
 from PIL import Image, ImageDraw, ImageFont
 
 from bot_core.config import ConfigManager
-from bot_core.models import MemeOptionSpec, MemeTemplateInfo
+from bot_core.models import MemeOptionSpec, MemeShortcutSpec, MemeTemplateInfo
 from bot_core.services.identity_service import IdentityService
 from bot_core.services.media_store import MediaStore
 from bot_core.storage.repositories import Repository
@@ -468,6 +469,20 @@ class MemeService:
                     parser_flags=cls._extract_parser_flags(opt.get("parser_flags"), opt_name),
                 )
             )
+        parsed_shortcuts: list[MemeShortcutSpec] = []
+        for sc in raw.get("shortcuts") or []:
+            if not isinstance(sc, dict):
+                continue
+            sc_key = str(sc.get("key") or "").strip()
+            if not sc_key:
+                continue
+            parsed_shortcuts.append(
+                MemeShortcutSpec(
+                    key=sc_key,
+                    args=[str(a) for a in (sc.get("args") or [])],
+                    humanized=str(sc.get("humanized") or ""),
+                )
+            )
         return MemeTemplateInfo(
             key=key,
             keywords=[str(k) for k in (raw.get("keywords") or [key])],
@@ -478,6 +493,7 @@ class MemeService:
             max_texts=int(params.get("max_texts", 0)),
             default_texts=[str(t) for t in (params.get("default_texts") or [])],
             options=parsed_opts,
+            shortcuts=parsed_shortcuts,
             is_mock=False,
         )
 
@@ -555,6 +571,83 @@ class MemeService:
             if score > 0 and (best is None or score > best[0]):
                 best = (score, tpl)
         return best[1] if best else None
+
+    @staticmethod
+    def _match_single_shortcut(sc: MemeShortcutSpec, text: str) -> list[str] | None:
+        q = (text or "").strip()
+        if not q:
+            return None
+        ql = q.lower()
+        if sc.key.lower() == ql or (sc.humanized and sc.humanized.lower() == ql):
+            return list(sc.args)
+        if any(ch in sc.key for ch in r".*+?[]()|\^$"):
+            try:
+                m = re.fullmatch(sc.key, q, re.IGNORECASE)
+            except re.error:
+                return None
+            if m:
+                gd = {k: (v or "") for k, v in m.groupdict().items()}
+                expanded: list[str] = []
+                for arg in sc.args:
+                    try:
+                        expanded.append(arg.format_map(gd) if gd else arg)
+                    except Exception:
+                        expanded.append(arg)
+                return expanded
+        return None
+
+    def match_shortcut(
+        self,
+        query: str,
+        *,
+        allow_disabled: bool = False,
+    ) -> tuple[MemeTemplateInfo, list[str]] | None:
+        q = (query or "").strip()
+        if not q:
+            return None
+        pool = self.list_templates(only_enabled=not allow_disabled)
+        for tpl in pool:
+            for sc in tpl.shortcuts:
+                args = self._match_single_shortcut(sc, q)
+                if args is not None:
+                    return tpl, args
+        return None
+
+    def _expand_leading_shortcut(self, tpl: MemeTemplateInfo, raw_args: str) -> list[str]:
+        tokens = self._safe_tokenize(raw_args)
+        if not tokens or not tpl.shortcuts:
+            return tokens
+        first = tokens[0]
+        for sc in tpl.shortcuts:
+            sc_args = self._match_single_shortcut(sc, first)
+            if sc_args is not None:
+                return [*sc_args, *tokens[1:]]
+        return tokens
+
+    def _resolve_character_alias(
+        self,
+        tpl: MemeTemplateInfo,
+        token: str,
+        char_aliases: dict[str, str],
+    ) -> str | None:
+        if not token or not char_aliases:
+            return None
+        low = token.strip().lower()
+        if not low:
+            return None
+        if low in char_aliases:
+            return char_aliases[low]
+        prefixes = sorted(
+            {p.strip().lower() for p in [tpl.key, *tpl.keywords] if p and p.strip()},
+            key=len,
+            reverse=True,
+        )
+        for pref in prefixes:
+            if low.startswith(pref) and len(low) > len(pref):
+                sub = low[len(pref) :].strip()
+                if sub in char_aliases:
+                    return char_aliases[sub]
+        return None
 
     def suggest_templates(
         self,
@@ -694,7 +787,7 @@ class MemeService:
                 if uid and uid not in result.accounts:
                     result.accounts.append(uid)
 
-        tokens = self._safe_tokenize(raw_args)
+        tokens = self._expand_leading_shortcut(tpl, raw_args)
         opt_by_key: dict[str, MemeOptionSpec] = {}
         choice_map: dict[str, tuple[MemeOptionSpec, str]] = {}
         bool_flags: dict[str, MemeOptionSpec] = {}
@@ -713,9 +806,19 @@ class MemeService:
             for choice in opt.choices:
                 choice_map[choice.lower()] = (opt, choice)
 
-        remaining: list[str] = []
+        char_opt = opt_by_key.get("character")
+        raw_aliases = self.config_mgr.config.meme_engine.character_aliases or {}
+        char_aliases = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in raw_aliases.items()
+            if k and str(k).strip() and v and str(v).strip()
+        }
 
-        for tok in tokens:
+        remaining: list[str] = []
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+
             # Step 1: Explicit option=value
             if "=" in tok and not tok.startswith("="):
                 k_raw, v_raw = tok.split("=", 1)
@@ -724,20 +827,48 @@ class MemeService:
                     coerced = self._coerce_option_value(opt, v_raw.strip())
                     if coerced is not None:
                         result.options[opt.name] = coerced
+                        idx += 1
                         continue
 
             low = tok.lstrip("-").lower()
+
+            # Step 1b: Explicit --option value (from shortcuts or CLI flags)
+            if tok.startswith("-") and low in opt_by_key and idx + 1 < len(tokens):
+                opt = opt_by_key[low]
+                if opt.type != "boolean":
+                    coerced = self._coerce_option_value(opt, tokens[idx + 1].strip())
+                    if coerced is not None:
+                        result.options[opt.name] = coerced
+                        idx += 2
+                        continue
 
             # Step 2a: Valid option choice / boolean whitelist
             if low in choice_map:
                 opt, canonical_choice = choice_map[low]
                 if opt.name not in result.options:
                     result.options[opt.name] = canonical_choice
+                    idx += 1
                     continue
             if low in bool_flags and tok.startswith("--"):
                 opt = bool_flags[low]
                 result.options[opt.name] = True
+                idx += 1
                 continue
+
+            # Step 2a-bis: Configurable character alias lookup (e.g. 初音未来->miku, 冰川纱夜->纱夜)
+            if (
+                not remaining
+                and char_opt is not None
+                and char_opt.name not in result.options
+                and char_aliases
+            ):
+                mapped_char = self._resolve_character_alias(tpl, tok, char_aliases)
+                if mapped_char is not None:
+                    coerced_char = self._coerce_option_value(char_opt, mapped_char)
+                    if coerced_char is not None:
+                        result.options[char_opt.name] = coerced_char
+                        idx += 1
+                        continue
 
             # Step 2b: Account recognition (supports avatars, name text slots, and quote-autofill templates)
             resolved_acct = self.identity.resolve_account_token(tok)
@@ -749,10 +880,12 @@ class MemeService:
                 and not remaining
             ):
                 result.accounts.append(resolved_acct)
+                idx += 1
                 continue
 
             # Step 3: Remaining text tokens
             remaining.append(tok)
+            idx += 1
 
         if remaining:
             joined = " ".join(remaining).strip()
