@@ -152,6 +152,12 @@ class MemeOptionSpec(BaseModel):
     parser_flags: list[str] = Field(default_factory=list)
 
 
+class MemeShortcutSpec(BaseModel):
+    key: str
+    args: list[str] = Field(default_factory=list)
+    humanized: str = ""
+
+
 class MemeTemplateInfo(BaseModel):
     key: str
     keywords: list[str] = Field(default_factory=list)
@@ -162,5 +168,6 @@ class MemeTemplateInfo(BaseModel):
     max_texts: int = 1
     default_texts: list[str] = Field(default_factory=list)
     options: list[MemeOptionSpec] = Field(default_factory=list)
+    shortcuts: list[MemeShortcutSpec] = Field(default_factory=list)
     enabled: bool = True
     is_mock: bool = False
