@@ -124,6 +124,7 @@ interface ConfigData {
     mock_mode: 'auto' | 'always' | 'never';
     random_avoid_recent: number;
     autofill_quote_text: boolean;
+    character_aliases?: Record<string, string>;
   };
 }
 
@@ -584,6 +585,32 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ onToast, onConfigChang
               />
               <span>缺台词自动补语录</span>
             </label>
+          </div>
+
+          <div>
+            <label className="c-label">角色别名映射（每行一条 别名=角色名，免写 character=，如 初音未来=miku / 022=纱夜）</label>
+            <textarea
+              className="c-input"
+              rows={4}
+              style={{ fontFamily: 'monospace', fontSize: 12, resize: 'vertical' }}
+              value={Object.entries(cfg.meme_engine.character_aliases ?? {})
+                .map(([k, v]) => `${k}=${v}`)
+                .join('\n')}
+              onChange={(e) => {
+                const next: Record<string, string> = {};
+                for (const line of e.target.value.split('\n')) {
+                  const idx = line.indexOf('=');
+                  if (idx <= 0) continue;
+                  const k = line.slice(0, idx).trim();
+                  const v = line.slice(idx + 1).trim();
+                  if (k && v) next[k] = v;
+                }
+                setCfg({
+                  ...cfg,
+                  meme_engine: { ...cfg.meme_engine, character_aliases: next },
+                });
+              }}
+            />
           </div>
 
           <hr className="a2ui-divider" />

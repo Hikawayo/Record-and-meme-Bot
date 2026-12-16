@@ -217,3 +217,15 @@ autofill_quote_text = true
 disabled_memes = []
 # 表情库预览图缓存过期小时数
 preview_cache_hours = 168
+
+[meme_engine.character_aliases]
+# 角色别名映射表（别名 = 官方角色名），用于 /表情 pjsk 初音未来 你好、/表情 邦邦说 纱夜 你好 等免写 character= 的场景
+# 可随时在此新增或覆盖，升级版本时 data/config.toml 不会被覆盖
+"初音未来" = "miku"
+"初音" = "miku"
+"爱莉" = "airi"
+"桃井爱莉" = "airi"
+"冰川纱夜" = "纱夜"
+"纱夜" = "纱夜"
+"sayo" = "纱夜"
+"022" = "纱夜"
