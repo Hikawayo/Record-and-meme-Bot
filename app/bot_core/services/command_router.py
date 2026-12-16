@@ -196,7 +196,11 @@ class CommandRouter:
             or cmd_lower in explicit_meme_aliases
             or (cmd_lower in custom_aliases and not rest)
         )
-        if not known_builtin and self.meme_service.match_template(cmd, exact_only=True) is None:
+        if (
+            not known_builtin
+            and self.meme_service.match_template(cmd, exact_only=True) is None
+            and self.meme_service.match_shortcut(cmd) is None
+        ):
             if source != "simulator" and self.governance.is_quiet_hours():
                 return {"handled": False, "reason": "quiet_hours"}
             return {"handled": False, "reason": "unmatched_direct_meme_silent"}
@@ -1121,6 +1125,12 @@ class CommandRouter:
     async def _cmd_direct_meme(self, event: BridgeEvent, word: str, rest: str, *, source: str) -> dict[str, Any]:
         """Direct /<meme_word> invocation: strictly exact-match & silent when unmatched to avoid chat noise."""
         tpl = self.meme_service.match_template(word, exact_only=True)
+        effective_rest = rest
         if not tpl:
-            return {"handled": False, "reason": "unmatched_direct_meme_silent"}
-        return await self._execute_meme(event, tpl.key, rest, source=source, direct=True)
+            sc_match = self.meme_service.match_shortcut(word)
+            if not sc_match:
+                return {"handled": False, "reason": "unmatched_direct_meme_silent"}
+            tpl, sc_args = sc_match
+            sc_prefix = " ".join(sc_args).strip()
+            effective_rest = f"{sc_prefix} {rest}".strip() if sc_prefix else rest
+        return await self._execute_meme(event, tpl.key, effective_rest, source=source, direct=True)
