@@ -310,15 +310,47 @@ class CommandRouter:
                 return (False, tail)
         return None
 
-    @staticmethod
-    def _extract_image_placeholder_filename(text: str) -> str:
-        """Detect Bridge image text placeholders such as '[图片] 7E90....png' and extract the filename."""
+    _IMAGE_PLACEHOLDER_INLINE_RE = re.compile(
+        r"\[(?:图片|image|img)\]\s*([^\s\[\]]+\.(?:png|jpe?g|gif|webp|bmp|jfif|heic|heif|avif|tiff?|ico|svg))",
+        re.IGNORECASE,
+    )
+    _IMAGE_PLACEHOLDER_FULL_RE = re.compile(
+        r"^\[(?:图片|image|img)\]\s*(.+)$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_image_placeholders(cls, text: str) -> tuple[str, str]:
+        """Strip Bridge image placeholders like '[图片] XXX.png' from anywhere in text.
+
+        Returns ``(cleaned_text, first_filename)``.
+        """
         s = (text or "").strip()
-        m = re.match(r"^\[(?:图片|image|img)\]\s*(.+)$", s, re.IGNORECASE)
-        if not m:
-            return ""
-        candidate = m.group(1).strip().replace("\\", "/")
-        return candidate.rsplit("/", 1)[-1].strip()
+        if not s:
+            return "", ""
+
+        matches = list(cls._IMAGE_PLACEHOLDER_INLINE_RE.finditer(s))
+        if matches:
+            first_candidate = matches[0].group(1).strip().replace("\\", "/")
+            first_fname = first_candidate.rsplit("/", 1)[-1].strip()
+            cleaned = cls._IMAGE_PLACEHOLDER_INLINE_RE.sub("", s)
+            cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+            cleaned = "\n".join(line.strip() for line in cleaned.splitlines()).strip()
+            return cleaned, first_fname
+
+        m_full = cls._IMAGE_PLACEHOLDER_FULL_RE.match(s)
+        if m_full:
+            candidate = m_full.group(1).strip().replace("\\", "/")
+            fname = candidate.rsplit("/", 1)[-1].strip()
+            return "", fname
+
+        return s, ""
+
+    @classmethod
+    def _extract_image_placeholder_filename(cls, text: str) -> str:
+        """Detect Bridge image text placeholders such as '[图片] 7E90....png' and extract the filename."""
+        _, fname = cls._strip_image_placeholders(text)
+        return fname
 
     def _resolve_quoted_payload(self, event: BridgeEvent) -> dict[str, Any]:
         """Combine event.reply_to with cached original message to recover image/text/sender/sent_at."""
@@ -338,8 +370,7 @@ class CommandRouter:
                     if img_path or img_url:
                         break
 
-        text = rep.text
-        placeholder_fname = self._extract_image_placeholder_filename(text)
+        text, placeholder_fname = self._strip_image_placeholders(rep.text)
         if cached is None and placeholder_fname:
             cached = self._recent_images_by_name.get(placeholder_fname.lower())
 

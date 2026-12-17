@@ -289,3 +289,75 @@ def test_outbound_compression_preserves_alpha_transparency_for_png_and_gif(isola
             if res.mode == "P":
                 pal = res.getpalette()
                 assert pal is not None and pal[255 * 3 : 255 * 3 + 3] == [255, 255, 255]
+
+
+def test_strip_image_placeholders_variants():
+    from bot_core.services.command_router import CommandRouter
+
+    assert CommandRouter._strip_image_placeholders(
+        "[图片] B1D35566-572B-4881-BA0F-ABA7D951C5C9.png"
+    ) == ("", "B1D35566-572B-4881-BA0F-ABA7D951C5C9.png")
+
+    assert CommandRouter._strip_image_placeholders(
+        "给文字备注文字不亚于 [图片] B1D35566-572B-4881-BA0F-ABA7D951C5C9.png"
+    ) == ("给文字备注文字不亚于", "B1D35566-572B-4881-BA0F-ABA7D951C5C9.png")
+
+    assert CommandRouter._strip_image_placeholders(
+        "[image] foo.webp 后面还有文字"
+    ) == ("后面还有文字", "foo.webp")
+
+    assert CommandRouter._strip_image_placeholders(
+        "前文 [图片] a.png 中间 [img] C:\\tmp\\b.jpg 后文"
+    ) == ("前文 中间 后文", "a.png")
+
+    assert CommandRouter._strip_image_placeholders("普通文字内容") == ("普通文字内容", "")
+
+
+@pytest.mark.asyncio
+async def test_mixed_text_and_image_quote_strips_placeholder_and_recovers_image(isolated_runtime):
+    rt = isolated_runtime
+    await rt.start()
+    try:
+        src_img = rt.media_store.temp_dir / "B1D35566-572B-4881-BA0F-ABA7D951C5C9.png"
+        src_img.write_bytes(make_test_png(300, 220, seed=77))
+
+        # Original mixed text + image message arrives and is indexed in _recent_images_by_name
+        orig = BridgeEvent(
+            event_id="e_mixed_1",
+            timestamp=1700000200,
+            chat_id="g1",
+            message_id="orig_mixed_1",
+            sender=EventSender(user_id="abc123456", nickname="DemoUser"),
+            segments=[
+                EventSegment(type="text", text="给文字备注文字不亚于"),
+                EventSegment(type="image", file_path=str(src_img)),
+            ],
+        )
+        await rt.router.handle_event(orig, source="simulator")
+
+        # Reply references it with mismatched message_id and trailing "[图片] xxx.png" placeholder
+        reply_mixed = BridgeEvent(
+            event_id="e_mixed_rep_1",
+            timestamp=1700000205,
+            chat_id="g1",
+            message_id="rep_mixed_1",
+            sender=EventSender(user_id="u002", nickname="Bob"),
+            reply_to=EventReplyTo(
+                message_id="mismatched_bridge_id",
+                sender_id="abc123456",
+                sender_nickname="DemoUser",
+                text="给文字备注文字不亚于 [图片] B1D35566-572B-4881-BA0F-ABA7D951C5C9.png",
+            ),
+            segments=[EventSegment(type="text", text="记录这个")],
+        )
+        res = await rt.router.handle_event(reply_mixed, source="simulator")
+        assert res["status"] == "created"
+        rec = rt.repo.get_record(res["seq"])
+        assert rec is not None
+        assert rec.kind == "image"
+        assert rec.file_path.startswith("images/")
+        assert rec.content == "给文字备注文字不亚于"
+        assert "[图片]" not in rec.content
+        assert "B1D35566-572B-4881-BA0F-ABA7D951C5C9.png" not in rec.content
+    finally:
+        await rt.stop()
