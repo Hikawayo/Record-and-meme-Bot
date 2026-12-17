@@ -278,8 +278,8 @@ class CommandRouter:
     def _match_record_synonym(self, text: str) -> tuple[bool, str] | None:
         """Return None if not a record command; otherwise (pure_image, remark).
 
-        Requires at least one whitespace character between the synonym and any trailing
-        text so casual replies like "记录这个干嘛" never false-trigger.
+        Requires whitespace or a recognized separator/pure-image token right after the
+        synonym so casual replies like "记录这个干嘛" never false-trigger.
         """
         cmds = self.config_mgr.config.commands
         clean = text.strip()
@@ -289,24 +289,38 @@ class CommandRouter:
                 clean = clean[len(p) :].strip()
                 break
         pure_kw = cmds.pure_image_keyword.strip()
+        sep_chars = "|｜,，、;；/"
+        kw_esc = re.escape(pure_kw) if pure_kw else ""
+        pure_pat = (
+            re.compile(
+                rf"(?:\[{kw_esc}\]|\({kw_esc}\)|（{kw_esc}）|「{kw_esc}」|【{kw_esc}】)"
+                rf"|(?:(?:^|(?<=[\s{sep_chars}])){kw_esc}(?=$|[\s{sep_chars}]))"
+            )
+            if pure_kw
+            else None
+        )
         for syn in sorted((s.strip() for s in cmds.record_synonyms if s.strip()), key=len, reverse=True):
             if clean == syn:
                 return (False, "")
             if clean.startswith(syn):
                 rest_raw = clean[len(syn) :]
-                if not rest_raw or not rest_raw[0].isspace():
+                if not rest_raw:
+                    return (False, "")
+                starts_with_boundary = rest_raw[0].isspace() or rest_raw[0] in sep_chars
+                starts_with_pure = bool(pure_pat and pure_pat.match(rest_raw))
+                if not starts_with_boundary and not starts_with_pure:
                     continue
                 tail = rest_raw.strip()
                 if not tail:
                     return (False, "")
-                if pure_kw:
-                    if tail == pure_kw:
-                        return (True, "")
-                    tokens = tail.split()
-                    if tokens[0] == pure_kw:
-                        return (True, " ".join(tokens[1:]).strip())
-                    if tokens[-1] == pure_kw:
-                        return (True, " ".join(tokens[:-1]).strip())
+                if pure_pat and pure_pat.search(tail):
+                    rem = pure_pat.sub("", tail)
+                    rem = re.sub(rf"\s*([{sep_chars}])\s*(?:\1\s*)+", r"\1", rem)
+                    rem = re.sub(rf"^\s*[{sep_chars}]+\s*", "", rem)
+                    rem = re.sub(rf"\s*[{sep_chars}]+\s*$", "", rem)
+                    rem = re.sub(r"[ \t]{2,}", " ", rem).strip()
+                    return (True, rem)
+                tail = re.sub(rf"^\s*[{sep_chars}]+\s*", "", tail).strip()
                 return (False, tail)
         return None
 
