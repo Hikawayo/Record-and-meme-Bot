@@ -65,6 +65,20 @@ def test_match_record_synonym_remark_and_anti_false_trigger(isolated_runtime):
     assert router._match_record_synonym("记录这个 绷不住了 笑死 纯图片") == (True, "绷不住了 笑死")
     # Keyword attached without space is treated as remark, not pure_image flag
     assert router._match_record_synonym("记录这个 纯图片表情包") == (False, "纯图片表情包")
+    assert router._match_record_synonym("记下这个纯图片表情包") is None
+
+    # Flexible combinations of remark + pure_image flag (middle, pipe/comma/slash, brackets, glued to synonym)
+    assert router._match_record_synonym("记下这个 绷不住了 纯图片 笑死") == (True, "绷不住了 笑死")
+    assert router._match_record_synonym("记下这个 绷不住了|纯图片") == (True, "绷不住了")
+    assert router._match_record_synonym("记下这个 纯图片|绷不住了") == (True, "绷不住了")
+    assert router._match_record_synonym("记下这个 备注1|纯图片|备注2") == (True, "备注1|备注2")
+    assert router._match_record_synonym("记下这个 绷不住了，纯图片") == (True, "绷不住了")
+    assert router._match_record_synonym("记下这个 绷不住了/纯图片") == (True, "绷不住了")
+    assert router._match_record_synonym("记下这个 绷不住了（纯图片）") == (True, "绷不住了")
+    assert router._match_record_synonym("记下这个 [纯图片] 绷不住了") == (True, "绷不住了")
+    assert router._match_record_synonym("记下这个纯图片") == (True, "")
+    assert router._match_record_synonym("记下这个纯图片 绷不住了") == (True, "绷不住了")
+    assert router._match_record_synonym("记下这个纯图片|绷不住了") == (True, "绷不住了")
 
 
 @pytest.mark.asyncio
