@@ -311,6 +311,14 @@ def test_strip_image_placeholders_variants():
     ) == ("前文 中间 后文", "a.png")
 
     assert CommandRouter._strip_image_placeholders("普通文字内容") == ("普通文字内容", "")
+    # User-typed text starting with [图片] must NOT be swallowed as a placeholder
+    assert CommandRouter._strip_image_placeholders("[图片] 我觉得不行") == ("[图片] 我觉得不行", "")
+    assert CommandRouter._strip_image_placeholders("[image] hello world") == ("[image] hello world", "")
+    # Filenames with spaces or extensionless hex/UUID hashes still match the tightened fallback
+    assert CommandRouter._strip_image_placeholders("[图片] my photo 1.png") == ("", "my photo 1.png")
+    assert CommandRouter._strip_image_placeholders(
+        "[图片] B1D35566-572B-4881-BA0F-ABA7D951C5C9"
+    ) == ("", "B1D35566-572B-4881-BA0F-ABA7D951C5C9")
 
 
 @pytest.mark.asyncio
@@ -359,5 +367,57 @@ async def test_mixed_text_and_image_quote_strips_placeholder_and_recovers_image(
         assert rec.content == "给文字备注文字不亚于"
         assert "[图片]" not in rec.content
         assert "B1D35566-572B-4881-BA0F-ABA7D951C5C9.png" not in rec.content
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_manual_bracket_text_not_swallowed_and_missing_image_card_fallback(isolated_runtime, monkeypatch):
+    rt = isolated_runtime
+    await rt.start()
+    try:
+        # 1. User manually types "[图片] 我觉得不行" -> must record as normal text, not image_missing
+        ev = BridgeEvent(
+            event_id="e_manual_1",
+            timestamp=1700000300,
+            chat_id="g1",
+            message_id="rep_manual_1",
+            sender=EventSender(user_id="u002", nickname="Bob"),
+            reply_to=EventReplyTo(
+                message_id="orig_manual_1",
+                sender_id="abc123456",
+                sender_nickname="DemoUser",
+                text="[图片] 我觉得不行",
+            ),
+            segments=[EventSegment(type="text", text="记录这个")],
+        )
+        res = await rt.router.handle_event(ev, source="simulator")
+        assert res["status"] == "created"
+        rec = rt.repo.get_record(res["seq"])
+        assert rec is not None
+        assert rec.kind == "text"
+        assert rec.content == "[图片] 我觉得不行"
+
+        # 2. Missing image file with empty content falls back to "[图片]" instead of "(空内容)"
+        captured: list[str] = []
+        orig_wrap = rt.card_renderer._wrap_text
+
+        def _spy_wrap(draw, text, font, max_w):
+            captured.append(text)
+            return orig_wrap(draw, text, font, max_w)
+
+        monkeypatch.setattr(rt.card_renderer, "_wrap_text", _spy_wrap)
+        missing_rec = RecordModel(
+            seq=999,
+            content="",
+            sender="abc123456",
+            sender_name="DemoUser",
+            sent_at=1764587460000,
+            kind="image",
+            file_path="images/does_not_exist.png",
+        )
+        card_path = await rt.card_renderer.render_quote_card(missing_rec)
+        assert card_path.exists()
+        assert captured == ["[图片]"]
     finally:
         await rt.stop()

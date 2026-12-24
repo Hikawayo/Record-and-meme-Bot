@@ -257,7 +257,7 @@ class CardRenderer:
             bubble_w = img_target_w
             bubble_h = img_target_h
         else:
-            content_text = record.content or "(空内容)"
+            content_text = record.content or ("[图片]" if record.kind == "image" else "(空内容)")
             text_lines = self._wrap_text(probe_draw, content_text, font_body, max_content_w)
             widest_line = max(
                 (probe_draw.textbbox((0, 0), ln, font=font_body)[2] for ln in text_lines),
