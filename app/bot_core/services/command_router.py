@@ -329,7 +329,9 @@ class CommandRouter:
         re.IGNORECASE,
     )
     _IMAGE_PLACEHOLDER_FULL_RE = re.compile(
-        r"^\[(?:图片|image|img)\]\s*(.+)$",
+        r"^\[(?:图片|image|img)\]\s*"
+        r"(.+\.(?:png|jpe?g|gif|webp|bmp|jfif|heic|heif|avif|tiff?|ico|svg)"
+        r"|(?:[^\s\[\]]*[/\\])?[0-9a-f]{8,}(?:-[0-9a-f]{4,}){0,4})$",
         re.IGNORECASE,
     )
 
