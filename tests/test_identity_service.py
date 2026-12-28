@@ -161,3 +161,110 @@ def test_remote_live_avatar_candidate_order_zero_byte_fallback_and_local_persist
     img5 = rt.identity.load_avatar_image("c77777", size=64)
     assert img5 is not None
     assert requested_urls == []
+
+
+def test_name_json_wid_array_merges_variants_and_cleans_stale_avatars(isolated_runtime, monkeypatch):
+    import httpx
+
+    rt = isolated_runtime
+    data_dir = rt.config_mgr.data_dir
+    meme_dir = data_dir / "meme_avatars"
+    avatars_dir = data_dir / "avatars"
+
+    # Simulate real-world .name.json where wid is a JSON array and only one variant has .name.json
+    old_jpg = avatars_dir / "wx1234567.jpg"
+    old_jpg.write_bytes(_make_solid_jpeg(128, (200, 30, 30)))
+    old_meme_png = meme_dir / "ywx1234567.meme.png"
+    old_meme_png.write_bytes(make_test_png(256, 256, seed=5))
+    (meme_dir / "wx1234567.name.json").write_text(
+        json.dumps(
+            {"name": "Member A", "wid": ["wx1234567", "1234567", "ywx1234567"]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rt.identity.rebuild_index()
+
+    # Must merge into a single equivalence group
+    assert rt.identity.are_equivalent("wx1234567", "ywx1234567")
+    assert rt.identity.are_equivalent("wx1234567", "1234567")
+    members = rt.identity.get_group_members("wx1234567")
+    assert "wx1234567" in members and "ywx1234567" in members
+
+    groups = [g for g in rt.identity.list_member_groups() if "wx1234567" in g["members"]]
+    assert len(groups) == 1
+    assert groups[0]["wids"] == ["1234567", "wx1234567", "ywx1234567"]
+    assert groups[0]["avatar_count"] == 2
+
+    # Remote avatar candidates must contain clean individual wids, never a stringified list
+    cands = rt.identity.get_remote_avatar_candidates("wx1234567")
+    assert all("[" not in c and "'" not in c for c in cands)
+    assert "1234567" in cands and "wx1234567" in cands and "ywx1234567" in cands
+
+    # Runtime observe_member on an unseen wid variant attaches to the same group instead of splitting
+    rt.identity.observe_member("1234567", "Member A Live")
+    assert rt.identity.are_equivalent("1234567", "wx1234567")
+
+    # Live remote avatar refresh must clean BOTH stale variants across avatars/ and meme_avatars/
+    fresh_blue_jpg = _make_solid_jpeg(128, (20, 80, 220))
+
+    class _FakeResp:
+        def __init__(self, status_code: int, content: bytes):
+            self.status_code = status_code
+            self.content = content
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str):
+            if url.endswith("/avatar/1234567/0"):
+                return _FakeResp(200, fresh_blue_jpg)
+            return _FakeResp(200, b"")
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    rt.config_mgr.config.identity.remote_avatar_url_template = "http://127.0.0.1:9000/avatar/{wid}/0"
+    rt.config_mgr.config.identity.remote_avatar_persist_local = True
+
+    img = rt.identity.load_avatar_image("wx1234567", size=64)
+    assert img is not None
+    r, g, b, _ = img.getpixel((32, 32))
+    assert b > 180 and r < 60
+    assert not old_meme_png.exists()
+
+
+def test_wid_array_cross_file_merge_and_save_member_avatar_preserves_list(isolated_runtime):
+    rt = isolated_runtime
+    data_dir = rt.config_mgr.data_dir
+    meme_dir = data_dir / "meme_avatars"
+
+    # Two separate .name.json files sharing one element inside a wid list
+    (meme_dir / "alpha_acct.name.json").write_text(
+        json.dumps({"name": "Alpha", "wid": ["shared_id_99", "alpha_alt"]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (meme_dir / "beta_acct.name.json").write_text(
+        json.dumps({"name": "Beta", "wid": "SHARED_ID_99"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    rt.identity.rebuild_index()
+    assert rt.identity.are_equivalent("alpha_acct", "beta_acct")
+
+    # Saving a new avatar with an additional wid must preserve the existing wid list instead of overwriting it
+    rt.identity.save_member_avatar(
+        account="alpha_acct",
+        image_bytes=make_test_png(128, 128, seed=11),
+        target="avatars",
+        display_name="Alpha Updated",
+        wid="gamma_extra",
+    )
+    saved_meta = json.loads((meme_dir / "alpha_acct.name.json").read_text(encoding="utf-8"))
+    assert saved_meta["name"] == "Alpha Updated"
+    assert saved_meta["wid"] == ["shared_id_99", "alpha_alt", "gamma_extra"]

@@ -77,6 +77,7 @@ class IdentityService:
         self._uf = _UnionFind()
         self._groups: dict[str, IdentityGroup] = {}
         self._member_to_root: dict[str, str] = {}
+        self._wid_to_root: dict[str, str] = {}
         self._display_names: dict[str, str] = {}
         self._name_to_canonicals: dict[str, list[str]] = {}
         self._observed_members: dict[str, str] = {}
@@ -129,12 +130,80 @@ class IdentityService:
         except Exception:
             return (0, 0)
 
+    @staticmethod
+    def _parse_wid_values(raw: Any) -> list[str]:
+        """Normalize a wid field that may be a string, list/tuple/set of strings, or None."""
+        if raw is None or isinstance(raw, bool):
+            return []
+        items: list[Any]
+        if isinstance(raw, (list, tuple, set)):
+            items = list(raw)
+        elif isinstance(raw, str):
+            items = [part for part in re.split(r"[,，;；\r\n]+", raw)]
+        elif isinstance(raw, (int, float)):
+            items = [str(raw)]
+        else:
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            if item is None or isinstance(item, bool):
+                continue
+            if isinstance(item, (list, tuple, set)):
+                for nested in IdentityService._parse_wid_values(item):
+                    key = nested.lower()
+                    if key not in seen:
+                        seen.add(key)
+                        result.append(nested)
+                continue
+            val = str(item).strip()
+            if not val:
+                continue
+            key = val.lower()
+            if key not in seen:
+                seen.add(key)
+                result.append(val)
+        return result
+
+    def _update_name_meta(
+        self,
+        meta_path: Path,
+        *,
+        display_name: str = "",
+        wid: str | list[str] = "",
+    ) -> None:
+        meta: dict[str, Any] = {}
+        if meta_path.exists():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                meta = {}
+        if display_name:
+            meta["name"] = display_name.strip()
+        new_wids = self._parse_wid_values(wid)
+        if new_wids:
+            existing_raw = meta.get("wid")
+            merged_wids = self._parse_wid_values(existing_raw)
+            seen = {w.lower() for w in merged_wids}
+            for w in new_wids:
+                if w.lower() not in seen:
+                    seen.add(w.lower())
+                    merged_wids.append(w)
+            if isinstance(existing_raw, list) or len(merged_wids) > 1:
+                meta["wid"] = merged_wids
+            else:
+                meta["wid"] = merged_wids[0]
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
     def rebuild_index(self) -> None:
         """Scan avatars/, meme_avatars/, *.name.json (wid merging), and DB accounts."""
         self._compile_rules()
         uf = _UnionFind()
         avatars_by_acct: dict[str, list[AvatarCandidate]] = {}
         wid_to_accounts: dict[str, list[str]] = {}
+        wid_raw_values: dict[str, list[str]] = {}
         display_names: dict[str, str] = {}
         all_accounts: set[str] = set()
 
@@ -177,14 +246,28 @@ class IdentityService:
                 if fname.endswith(".name.json"):
                     raw_acct = path.name[: -len(".name.json")]
                     try:
-                        meta = json.loads(path.read_text(encoding="utf-8"))
+                        loaded_meta = json.loads(path.read_text(encoding="utf-8"))
+                        meta = loaded_meta if isinstance(loaded_meta, dict) else {}
                     except Exception:
                         meta = {}
-                    name = str(meta.get("name") or meta.get("display_name") or meta.get("nickname") or "").strip()
+                    raw_name = meta.get("name") or meta.get("display_name") or meta.get("nickname") or ""
+                    name = str(raw_name).strip() if isinstance(raw_name, (str, int, float)) else ""
                     acct = _register_account(raw_acct, name=name)
-                    wid = str(meta.get("wid") or "").strip()
-                    if acct and wid:
-                        wid_to_accounts.setdefault(wid, []).append(acct)
+                    wids = self._parse_wid_values(meta.get("wid"))
+                    for extra_w in self._parse_wid_values(meta.get("wids")):
+                        if extra_w.lower() not in {x.lower() for x in wids}:
+                            wids.append(extra_w)
+                    if acct and wids:
+                        for wid in wids:
+                            wid_key = self.clean_account(wid)
+                            if not wid_key:
+                                continue
+                            bucket = wid_to_accounts.setdefault(wid_key, [])
+                            if acct not in bucket:
+                                bucket.append(acct)
+                            raw_bucket = wid_raw_values.setdefault(wid_key, [])
+                            if wid not in raw_bucket:
+                                raw_bucket.append(wid)
                 elif path.suffix.lower() in IMAGE_EXTENSIONS:
                     stem = path.stem
                     if stem.lower().endswith(".meme"):
@@ -202,12 +285,18 @@ class IdentityService:
         for obs_acct, obs_name in self._observed_members.items():
             _register_account(obs_acct, name=obs_name)
 
-        # 4. Merge accounts sharing the same wid
-        for wid, accts in wid_to_accounts.items():
-            if len(accts) > 1:
-                head = accts[0]
-                for other in accts[1:]:
-                    uf.union(head, other)
+        # 4. Merge accounts sharing the same wid, and link existing accounts matching a declared wid
+        for wid_key, accts in wid_to_accounts.items():
+            if not accts:
+                continue
+            head = accts[0]
+            for other in accts[1:]:
+                uf.union(head, other)
+            if wid_key in all_accounts:
+                uf.union(head, wid_key)
+            wid_stem = self.normalize_stem(wid_key)
+            if wid_stem and wid_stem in all_accounts:
+                uf.union(head, wid_stem)
 
         # 5. Materialize equivalence groups
         groups: dict[str, IdentityGroup] = {}
@@ -222,11 +311,14 @@ class IdentityService:
             if not grp.display_name and acct in display_names:
                 grp.display_name = display_names[acct]
 
-        for wid, accts in wid_to_accounts.items():
+        wid_to_root: dict[str, str] = {}
+        for wid_key, accts in wid_to_accounts.items():
             if accts:
                 root = uf.find(accts[0])
                 if root in groups:
-                    groups[root].wids.add(wid)
+                    wid_to_root[wid_key] = root
+                    for raw_w in wid_raw_values.get(wid_key, [wid_key]):
+                        groups[root].wids.add(raw_w)
 
         name_to_canonicals: dict[str, list[str]] = {}
         for root, grp in groups.items():
@@ -243,6 +335,7 @@ class IdentityService:
         self._uf = uf
         self._groups = groups
         self._member_to_root = member_to_root
+        self._wid_to_root = wid_to_root
         self._display_names = display_names
         self._name_to_canonicals = name_to_canonicals
 
@@ -252,9 +345,13 @@ class IdentityService:
             return ""
         if acct in self._member_to_root:
             return self._member_to_root[acct]
+        if acct in self._wid_to_root:
+            return self._wid_to_root[acct]
         stem = self.normalize_stem(acct)
         if stem in self._member_to_root:
             return self._member_to_root[stem]
+        if stem in self._wid_to_root:
+            return self._wid_to_root[stem]
         return stem or acct
 
     def get_group_members(self, account: str) -> list[str]:
@@ -286,10 +383,17 @@ class IdentityService:
         if is_new_member:
             self._uf.find(acct)
             stem = self.normalize_stem(acct)
-            root = self._member_to_root.get(stem) if stem and stem in self._member_to_root else ""
+            root = (
+                self._member_to_root.get(stem)
+                if stem and stem in self._member_to_root
+                else (
+                    self._wid_to_root.get(acct)
+                    or (self._wid_to_root.get(stem) if stem else None)
+                    or ""
+                )
+            )
             if root:
                 self._uf.union(acct, root)
-                root = self._uf.find(acct)
             else:
                 if stem and stem != acct:
                     self._uf.find(stem)
@@ -320,10 +424,10 @@ class IdentityService:
         acct = self.clean_account(token)
         if not acct:
             return False
-        if acct in self._member_to_root:
+        if acct in self._member_to_root or acct in self._wid_to_root:
             return True
         stem = self.normalize_stem(acct)
-        if stem in self._member_to_root:
+        if stem in self._member_to_root or stem in self._wid_to_root:
             return True
         return self.matches_account_rule(acct)
 
@@ -586,18 +690,7 @@ class IdentityService:
             with Image.open(BytesIO(image_bytes)) as img:
                 ImageOps.exif_transpose(img).convert("RGBA").save(dest, format="PNG")
             if display_name or wid:
-                meta_path = folder / f"{acct}.name.json"
-                meta: dict[str, Any] = {}
-                if meta_path.exists():
-                    try:
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    except Exception:
-                        meta = {}
-                if display_name:
-                    meta["name"] = display_name.strip()
-                if wid:
-                    meta["wid"] = wid.strip()
-                meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                self._update_name_meta(folder / f"{acct}.name.json", display_name=display_name, wid=wid)
         else:
             folder = data_dir / "avatars"
             folder.mkdir(parents=True, exist_ok=True)
@@ -619,18 +712,7 @@ class IdentityService:
             if display_name or wid:
                 meme_dir = data_dir / "meme_avatars"
                 meme_dir.mkdir(parents=True, exist_ok=True)
-                meta_path = meme_dir / f"{acct}.name.json"
-                meta = {}
-                if meta_path.exists():
-                    try:
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    except Exception:
-                        meta = {}
-                if display_name:
-                    meta["name"] = display_name.strip()
-                if wid:
-                    meta["wid"] = wid.strip()
-                meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                self._update_name_meta(meme_dir / f"{acct}.name.json", display_name=display_name, wid=wid)
 
         self.rebuild_index()
         return dest
